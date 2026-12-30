@@ -134,6 +134,8 @@ tmp/
 .codex/
 .anthropic/
 AGENTS.md
+# Keep the fork's project context tracked (.omp/AGENTS.md + .omp/RULES.md).
+!/.omp/AGENTS.md
 CLAUDE.local.md
 .opencode/
 opencode.json
