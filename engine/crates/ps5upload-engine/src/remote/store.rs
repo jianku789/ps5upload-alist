@@ -722,7 +722,7 @@ mod tests {
             Protocol::Sftp,
             Protocol::Nfs,
         ] {
-            let mut other = conn("Other", protocol);
+            let mut other = conn("Other", protocol.clone());
             other.user_agent = Some("must-not-be-saved".into());
             let added = s.add(other, Secret::None).unwrap();
             assert!(added.conn.user_agent.is_none(), "{protocol:?}");
@@ -736,7 +736,8 @@ mod tests {
         stale.protocol = Protocol::Ftp;
         s.update(&stale.id, stale.clone(), None).unwrap();
         assert!(s.get(&stale.id).unwrap().0.user_agent.is_none());
-        assert_eq!(s.get(&stale.id).unwrap().1, pw("still-secret"));
+        // Another protocol is another machine (same_machine): the saved secret is dropped.
+        assert_eq!(s.get(&stale.id).unwrap().1, Secret::None);
         let raw = std::fs::read_to_string(dir.join("connections.json")).unwrap();
         assert!(!raw.contains("must-not-be-saved"), "{raw}");
         assert!(!raw.contains("stale-direct-update"), "{raw}");
