@@ -184,9 +184,11 @@ import {
 import { useFsNavStore } from "../../state/fsNavigation";
 import { isStagingCancelled } from "../../lib/browserStaging";
 import {
+  canPickFolder,
   droppedItems,
   picksFromDrop,
   picksFromInput,
+  sendablePicks,
   stagePicksWithTask,
   type DevicePick,
 } from "../../lib/devicePick";
@@ -325,6 +327,8 @@ import { backUpTarget, filesBackStep, folderTitle, revealAboveKeyboard } from ".
 import { FilesColumn, PhoneFolderRow, PhoneSelectionActions, PhoneSelectionRow, PhoneStagedBar } from "./PhoneBars";
 import { driveLabel, namedDriveOf } from "../../lib/driveNames";
 import { jobLiveFromSnapshot } from "../../lib/jobLive";
+import { isRemotePath } from "../../lib/remotePath";
+import { savingHereText } from "../../lib/savingHere";
 
 function parent(p: string): string {
   if (p === "/" || p === "") return "/";
@@ -1809,8 +1813,8 @@ export default function FileSystemScreen() {
    *  task, with a Cancel), then into this folder like any picked file or folder. A cancel or a
    *  failure removes every copy made on the server. */
   const addFromDevice = async (picks: DevicePick[]) => {
-    const sendable = picks.filter((p) => p.kind === "file" || p.files.length > 0);
-    if (sendable.length < picks.length)
+    const { sendable, leftOut } = sendablePicks(picks);
+    if (leftOut)
       pushNotification(
         "info",
         tr("fs_device_empty_folder", undefined, "Empty folders aren't sent from a browser"),
@@ -3337,6 +3341,7 @@ export default function FileSystemScreen() {
       jobId,
       {
         isLive,
+        goesOn: !asZip && !server && !isRemotePath(dest),
         onProgress: (p) => fsDownload.setProgress(p),
         onLostContact: (e) => fsDownload.setLostContact(e),
         onDone: () => {
@@ -4433,7 +4438,7 @@ export default function FileSystemScreen() {
                 disabled={loading || !host?.trim() || localBusy !== null}
                 onMainClick={() => void addFolderHere()}
                 onPick={(p) => void addPicked([p], "folder")}
-                thisDevice={() => deviceFolderInput.current?.click()}
+                thisDevice={canPickFolder() ? () => deviceFolderInput.current?.click() : undefined}
               />
             )}
             {!isTauriEnv() && (
@@ -6266,11 +6271,17 @@ function BulkOpBanner({
 
       {cancelRequested && op !== "delete" && (
         <div className="mb-2 rounded-[var(--radius-field)] border border-[color-mix(in_srgb,var(--color-warn)_40%,transparent)] bg-[var(--color-warn-soft)] p-2 text-xs text-[var(--color-warn)]">
-          {tr(
-            "fs_bulk_cancel_copy_explainer",
-            undefined,
-            "Cancelling: the PS5 is stopping the copy and removing the half-copied files. Your original files are not touched.",
-          )}
+          {op === "paste-move"
+            ? tr(
+                "fs_bulk_cancel_move_explainer",
+                undefined,
+                "Cancelling: the PS5 is stopping the move. If it was almost done, it finishes instead. Wait for its answer.",
+              )
+            : tr(
+                "fs_bulk_cancel_copy_explainer",
+                undefined,
+                "Cancelling: the PS5 is stopping the copy and removing the half-copied files. Your original files are not touched.",
+              )}
         </div>
       )}
 
@@ -6352,6 +6363,7 @@ function DownloadOpBanner({
   const totalBytes = useFsDownloadOpStore(
     (s) => downloadForHost(s, host).totalBytes,
   );
+  const saving = useFsDownloadOpStore((s) => downloadForHost(s, host).saving);
   const lostContact = useFsDownloadOpStore(
     (s) => downloadForHost(s, host).lostContact,
   );
@@ -6405,12 +6417,18 @@ function DownloadOpBanner({
           </span>
         )}
         {/* Speed over the last seconds and the time left (#981), not an average since the start. */}
-        <RateFigures
-          id={`download:${rootName}:${startedAtMs}`}
-          done={bytesReceived}
-          total={totalBytes}
-          className="text-[var(--color-muted)]"
-        />
+        {saving ? (
+          <span className="text-[var(--color-warn)]" role="status" data-testid="fs-download-saving">
+            {savingHereText(saving)}
+          </span>
+        ) : (
+          <RateFigures
+            id={`download:${rootName}:${startedAtMs}`}
+            done={bytesReceived}
+            total={totalBytes}
+            className="text-[var(--color-muted)]"
+          />
+        )}
       </div>
 
       {lostContact && (

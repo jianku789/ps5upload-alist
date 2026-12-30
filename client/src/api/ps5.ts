@@ -23,9 +23,11 @@ import { LOADER_NOT_CHECKED, loaderCheckHeld } from "../lib/helperSendGate";
 import { kernelPatcherOf, rememberKernelSend } from "../lib/autoLoaderGuard";
 import { fetchConsoleStat, fetchConsoleStatOrMissing } from "./consoleFiles";
 import { readWithRetries } from "../lib/pollRead";
+import { withActivation } from "../screens/Accounts/userSlots";
 import { ENGINE_LONG_TIMEOUT_MS, ENGINE_TIMEOUT_MS, engineFetch, engineLongPost } from "../lib/engineFetch";
 import { WORDED_ERROR_CODES } from "../lib/payloadErrors";
 import { errorWithApiCode } from "../lib/apiError";
+import { updateSource } from "../lib/updateSource";
 // Logging wrapper: every command leaves a trace breadcrumb + logs failures at
 // warn. See lib/invokeLogged.ts. (Channel still comes straight from core.)
 import { isTauriEnv } from "../lib/tauriEnv";
@@ -228,6 +230,8 @@ export interface ProfileUser {
   uid: number;
   uid_hex: string;
   username: string;
+  /** Whether the user's account is activated (has an account ID). Missing: not known. */
+  activated?: boolean;
 }
 
 /** Foreground user + local users + account-name slots. */
@@ -245,7 +249,7 @@ export type SquareMode = "crop" | "fit";
 /** Read the foreground user, the console's local users, and the
  *  offline-account name slots. */
 export async function profileInfo(addr?: string): Promise<ProfileInfo> {
-  return invoke<ProfileInfo>("profile_info", { req: { addr: addr ?? null } });
+  return withActivation(await invoke<ProfileInfo>("profile_info", { req: { addr: addr ?? null } }));
 }
 
 /** Rename an offline-account name slot (1-based). */
@@ -731,6 +735,9 @@ export async function sendPayloadChecked(
   /** An unattended playlist's step: never through Payload Manager (#903). */
   unattended = false,
 ): Promise<{ viaPayloadManager: boolean }> {
+  // An FTP server takes the connection and drops what it is sent: all the app could say was
+  // "Broken pipe" (someone had typed 2121 as the loader's port).
+  if (port === 21 || port === 2121) throw new PayloadSendRefused("ftp_port");
   // The web UI's send is made by the engine, which does this check itself. The question below
   // only exists in the desktop app: asked from a browser it failed every catalogue send with
   // "needs the desktop app".
@@ -1830,6 +1837,10 @@ export interface FsOpStatusSnapshot {
   cancel_requested: boolean;
   /** How long nothing has come from the console, in milliseconds. */
   silent_ms?: number;
+  /** As on a job: a dump to this computer, between its last byte and its last file. */
+  saving?: boolean;
+  save_files_left?: number;
+  save_files_total?: number;
 }
 
 export async function fsOpStatus(
@@ -5099,6 +5110,13 @@ export interface JobSnapshot {
    *  Absent on engines that do not send the counts. */
   settle_files_left?: number;
   settle_files_total?: number;
+  /** A folder download: the PS5 still goes through the folder. Sent once it has taken a second. */
+  reading_folder?: boolean;
+  /** A download: every byte has arrived, and this computer still makes the files permanent. How
+   *  many it has left, and the most it had. Sent once it has taken a second. */
+  saving?: boolean;
+  save_files_left?: number;
+  save_files_total?: number;
   /** Once the console has acknowledged every byte (#873): milliseconds since then, and
    *  milliseconds since it last confirmed anything new (a durable byte, a finished file, a file
    *  saved in place). Absent while bytes are still on their way and on older engines. */
@@ -5557,6 +5575,16 @@ export function humanizeJobErrorReason(
         "joberr.rar_password",
         "This .rar needs a password, or the password given was wrong. Enter the correct password and retry.",
       );
+    case "ava1_rar_large_dictionary":
+      return trStatic(
+        "err_rar_large_dict",
+        "This RAR archive was packed by RAR 7 with a dictionary of more than 4 GB, which PS5Upload can't unpack. Unpack it on your computer and upload the folder instead.",
+      );
+    case "ava1_rar_reader":
+      return trStatic(
+        "err_rar_reader",
+        "The part of PS5Upload that reads RAR archives stopped or didn't start. That doesn't mean the archive is damaged. Try again; if it happens again, unpack the archive on your computer and upload the folder instead.",
+      );
     case "ava1_rar_corrupt":
     case "ava1_rar_missing_volume":
     case "ava1_rar_reordered":
@@ -5937,6 +5965,9 @@ export interface UpdateCheck {
   /** Lowercase hex SHA-256 the release publishes for `download_url`; empty for releases
    *  before 10.2 (and absent in a result cached by an older build). */
   sha256?: string;
+  /** The place that answered: "github" or a mirror's id (`updateMirrors`). Absent in a result
+   *  cached by an older build. */
+  source?: string;
 }
 
 export interface UpdateDownload {
@@ -5962,7 +5993,12 @@ export interface UpdateDownload {
 export async function updateCheck(
   channel: "stable" | "prerelease" = "stable",
 ): Promise<UpdateCheck> {
-  return invoke<UpdateCheck>("update_check", { channel });
+  return invoke<UpdateCheck>("update_check", { channel, source: updateSource() });
+}
+
+/** The mirrors this app can update from besides GitHub ("Update from" in Settings). */
+export async function updateMirrors(): Promise<string[]> {
+  return invoke<string[]>("update_mirrors");
 }
 
 /** Stream the update archive into the app's updates folder (a download
@@ -5981,6 +6017,7 @@ export async function updateDownload(
     url,
     filename,
     sha256: sha256 || null,
+    source: updateSource(),
   });
 }
 
@@ -5989,6 +6026,8 @@ export const UPDATE_DOWNLOAD_PROGRESS_EVENT = "update-download-progress";
 
 /** How far an update download is, in bytes (`total` 0 until the server says). */
 export interface UpdateDownloadProgress {
+  /** Where the bytes come from now, as in `UpdateCheck.source`. */
+  source?: string;
   received: number;
   total: number;
 }
@@ -6013,7 +6052,12 @@ export async function updateDownloadApk(
   filename: string,
   sha256?: string,
 ): Promise<ApkDownload> {
-  return invoke<ApkDownload>("update_download_apk", { url, filename, sha256: sha256 || null });
+  return invoke<ApkDownload>("update_download_apk", {
+    url,
+    filename,
+    sha256: sha256 || null,
+    source: updateSource(),
+  });
 }
 
 /** Install a downloaded update (`version`) and restart into it (desktop: Windows, macOS, a
@@ -6097,7 +6141,9 @@ export async function updateOpenLog(): Promise<boolean> {
 }
 
 /** Whether the console's loader on :9021 answers (`healthy`), took the connection and never
- *  answered (`stuck`), or isn't there (`absent`). See lib/elfldrGuard.ts. */
+ *  answered (`stuck`), or isn't there (`absent`). Only for deciding whether to send: the engine
+ *  also says `healthy` for a loader it left alone and did not ask (`probed: false`), so never show
+ *  this to a person. See lib/elfldrGuard.ts. */
 export async function elfldrHealth(host: string): Promise<"healthy" | "stuck" | "absent" | "not-a-ps5"> {
   const r = await invoke<{ health: "healthy" | "stuck" | "absent"; not_a_ps5?: boolean }>("ps5_elfldr_health", { host });
   // The address takes a connection on every port: a VPN's own server, say.
@@ -6154,11 +6200,14 @@ export function parseHelperBusy(v: unknown): HelperBusy | null {
 
 /** What a status check knew of the payload loader on a console whose helper does not run: `up`
  *  takes a helper now, `down` nothing does, `helper_starting` one was sent moments ago,
- *  `console_starting` the PS5 itself just started (the loader is left alone in both). */
-export type LoaderState = "up" | "down" | "helper_starting" | "console_starting";
+ *  `console_starting` the PS5 itself just started (the loader is left alone in both),
+ *  `power_loss_screen` the PS5 is on but seems to wait on its "not turned off properly" screen. */
+export type LoaderState = "up" | "down" | "helper_starting" | "console_starting" | "power_loss_screen";
 
 function isLoaderState(v: unknown): v is LoaderState {
-  return v === "up" || v === "down" || v === "helper_starting" || v === "console_starting";
+  return (
+    v === "up" || v === "down" || v === "helper_starting" || v === "console_starting" || v === "power_loss_screen"
+  );
 }
 
 /**
@@ -6867,10 +6916,13 @@ export async function cheatsReposList(): Promise<CheatRepo[]> {
   return invoke("cheats_repos_list", {});
 }
 
+/** `retry`: the user asked for this search, so a site the engine could not reach a moment ago is
+ *  asked again now. */
 export async function cheatsReposSearch(
   query: string,
+  retry = false,
 ): Promise<CheatRepoSearchResponse> {
-  return invoke("cheats_repos_search", { req: { query } });
+  return invoke("cheats_repos_search", { req: { query, ...(retry ? { retry } : {}) } });
 }
 
 /** ok-checked-by-caller: Cheats screen shows per-repo outcome. */
@@ -7038,6 +7090,8 @@ export interface NetDiag {
   category: "public" | "private" | "domain" | "unknown";
   firewall_enabled?: boolean | null;
   allowed_by_rule?: boolean | null;
+  /** A Block rule for the engine, which wins over any Allow rule: adding one changes nothing. */
+  blocked_by_rule?: boolean | null;
 }
 
 /** Open Windows Settings at the network page for `adapter`. Nothing is changed by this call. */

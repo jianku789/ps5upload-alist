@@ -1,6 +1,7 @@
 import { getEngineUrl } from "../state/engine";
 import { discardBody } from "./discardBody";
-import { heardFromEngine } from "./engineUnreachable";
+import { savingHere, type SavingHere } from "./savingHere";
+import { engineRequest } from "./engineUnreachable";
 
 /**
  * The engine's own list of running jobs (`GET /api/jobs`). Only its transfers are used here: an
@@ -19,6 +20,8 @@ export interface RunningEngineJob {
   /** Files the console has made permanent so far, and the total (0 when not reported). */
   filesFinalized: number;
   filesFinalizingTotal: number;
+  /** A download whose files this computer is still making permanent. */
+  saving?: SavingHere;
   startedAtMs: number;
 }
 
@@ -48,6 +51,7 @@ export function parseRunningJobs(raw: unknown): RunningEngineJob[] {
       filesFinalized: num(j.files_finalized),
       filesFinalizingTotal: num(j.files_finalizing_total),
       startedAtMs: num(j.started_at_ms),
+      saving: savingHere(j),
     });
   }
   return out;
@@ -66,7 +70,7 @@ export async function fetchRunningJobs(): Promise<RunningEngineJob[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const res = heardFromEngine(await fetch(`${getEngineUrl()}/api/jobs`, { signal: controller.signal }));
+    const res = await engineRequest(fetch(`${getEngineUrl()}/api/jobs`, { signal: controller.signal }));
     if (!res.ok) {
       await discardBody(res);
       return [];

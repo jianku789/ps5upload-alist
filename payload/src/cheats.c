@@ -875,6 +875,7 @@ static int parse_json_file(const char *json, size_t json_len,
         cj_str(mod_buf, "type", m->type, sizeof(m->type));
         cj_str(mod_buf, "module_name", m->module_name,
                  sizeof(m->module_name));
+        if (cj_module_is_exe(m->module_name)) m->module_name[0] = '\0';
 
         int bval = 0;
         if (json_bool(mod_buf, "_sonic_enabled", &bval) == 0) {
@@ -912,7 +913,7 @@ static int parse_json_file(const char *json, size_t json_len,
                     int64_t sv = 0;
                     int bv = 0;
                     split_ctx_t sc = {cf, m, 0, 0};
-                    if (json_num(me_buf, "section", &sv) == 0) sc.section = (int)sv;
+                    if (json_num(me_buf, "section", &sv) == 0) sc.section = cj_loc_module(me_buf, (int)sv);
                     if (json_bool(me_buf, "absolute", &bv) == 0) sc.absolute = bv;
                     char offset[32] = "";
                     cj_str(me_buf, "offset", offset, sizeof offset);
@@ -3843,6 +3844,11 @@ int cheats_toggle(const char *title_id, int mod_index, int turn_on,
                     turn_on ? "on" : "off");
     }
     pthread_mutex_unlock(&g_apply_lock);
+    /* What a report needs to tell "it was refused" from "it was written and did nothing" (#1401). */
+    fprintf(stderr, "[cheats] %s #%d \"%.80s\" %s by hand (pid %d, base 0x%lx, %d places%s%s): %s\n", title_id, mod_index,
+            mod->name, is_button ? "pressed" : turn_on ? "on" : "off", (int)pid, (long)mod_base, mod->mem_count,
+            mod->module_name[0] ? ", module " : "", mod->module_name,
+            rc != 0 ? (err && err[0] ? err : "refused") : locked_out || absent || stays ? "only the switch saved" : "written");
     /* Off/On by hand starts this cheat's status over (#627): on is applied now, off is not
      * tracked; the watcher keeps it from here. */
     if (rc == 0 && strcmp(mod->type, "button") != 0)

@@ -182,7 +182,7 @@ time, it had 0-20 %. It has no Windows legs, because sccache is off on Windows.
 ## 4. Verify
 
 ```sh
-scripts/release/verify-release.sh v12.1.0      # every asset there, none empty
+scripts/release/verify-release.sh v12.1.0      # every asset there, none empty, each the one publish.yml attested
 ```
 
 The Mac `.dmg` must have no licence agreement, because the updater mounts it with nobody there
@@ -379,6 +379,60 @@ in its own PR:
 The version-sync job in engine-ci runs the check on every PR. Fuzzing (`cargo +nightly`) and the
 PS5Upload Play build (`PLAY_RUST_TOOLCHAIN`) keep their own nightly. `third_party/ava1` builds
 with the pin here; its own repository tests its minimum Rust.
+
+## The mirror on SourceForge
+
+When GitHub doesn't answer, the app can take an update from a mirror (`update_sources.rs`). It
+believes a mirror only with `latest.json.sig`, a signature over the exact `latest.json` by a key in
+its `PUBLIC_KEYS`. With that list empty there are no mirrors, and Settings doesn't show
+**Update from**.
+
+Once, to turn it on:
+
+```sh
+install -d -m 700 ~/.config/ps5upload
+(umask 077; openssl genpkey -algorithm ed25519 -out ~/.config/ps5upload/update-signing.key)
+gh secret set UPDATE_SIGNING_KEY < ~/.config/ps5upload/update-signing.key
+node scripts/release/sign-manifest.mjs public-key ~/.config/ps5upload/update-signing.key
+```
+
+The last line prints the public key: it goes into `PUBLIC_KEYS` as a string, with a line in the
+changelog and the FAQ, in the release that is to use the mirror. Keep a copy of the private key: if
+it is lost, installed apps can use the mirror again only after an update from GitHub.
+
+After each promotion:
+
+```sh
+scripts/release/mirror-sourceforge.sh v14.1.0 --dry-run   # checks everything, sends nothing
+scripts/release/mirror-sourceforge.sh v14.1.0
+```
+
+It refuses a release that isn't promoted, isn't signed by a key in this checkout's app, or is older
+than the mirror's. Without the secret a release comes out as before, unsigned, with a warning, and
+`verify-release.sh` warns too.
+
+To change the key: put the new public key beside the old one, release, and set the secret to the new
+key only when most people have that release.
+
+## Gradle checksums (Android)
+
+`client/src-tauri/android-gradle/` has the SHA-256 of Gradle and of every package the Android build
+downloads. `scripts/release/android-postinit-patch.sh` puts them into the generated project, and a
+file that changed under the same version stops the build. They belong to one version of Tauri and
+its plugins (`made-for.json`): after an update of those, the APK is built without the checks and the
+job shows a warning that names what changed. In a release, a package that has no stored checksum
+doesn't cost the APK either: after a failed try, `publish.yml` lets such packages through, with a
+warning (`relax`). A package whose checksum is wrong stops every try.
+
+To make them again, on Linux x64 with the Android SDK and a JDK 25:
+
+```sh
+make android-init android-build
+JAVA_HOME=... ANDROID_HOME=... NDK_HOME=... node scripts/release/android-gradle-checksums.mjs write
+```
+
+and commit the folder in the same PR. It downloads everything again (about 1.5 GB in the temporary
+folder, removed afterwards).
 
 ## Nightly flake report
 

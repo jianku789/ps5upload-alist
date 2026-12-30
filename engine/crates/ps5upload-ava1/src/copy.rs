@@ -109,6 +109,7 @@ fn register(op_id: u64, kind: &str, from: &str, to: &str) -> Result<(Registered,
                 bytes_copied: 0,
                 cancel_requested: early,
                 silent_ms: 0,
+                saving: None,
             },
             cancel: cancel.clone(),
             moved: None,
@@ -145,6 +146,17 @@ impl EngineOp {
             }
             op.snap.total_bytes = total;
             op.snap.bytes_copied = done;
+        }
+    }
+
+    /// This computer makes what it read permanent (`LiveNotes::saving_now`). Nothing is read from
+    /// the console meanwhile.
+    pub fn saving(&self, files: Option<(u64, u64)>) {
+        if let Some(op) = ops().lock().unwrap().get_mut(&self.op_id) {
+            op.snap.saving = files;
+            if files.is_some() {
+                op.moved = None;
+            }
         }
     }
 
@@ -476,14 +488,31 @@ enum Stopped {
     Gone,
     /// The job completed before the stop landed.
     Finished,
+    /// The stop came too late, and the job's last step failed, with the console's words. The
+    /// console removes what is unfinished itself; a whole copy may be in its place.
+    Failed(String),
     /// The stop was not delivered, or the console did not say it let go.
     Unconfirmed,
 }
 
-/// Sends `job.cancel` and waits (bounded) for the console's own answer that the job is gone.
-/// Best effort: the user's stop must not wait on a console that is not there, and a timeout, a
-/// lost session or an unexpected answer is `Unconfirmed`, never a guess.
-async fn stop_on_console(pool: &Pool, console: &str, jobref: &[u8]) -> Stopped {
+/// Unanswered status calls in a row after which the console counts as gone: deleting a move's
+/// source with many files can hold up an answer, one that never comes should not hold the user up.
+const STOP_UNANSWERED: u32 = 2;
+/// The same for a move: up to about half a minute.
+const STOP_UNANSWERED_MOVE: u32 = 13;
+/// A console that keeps answering "still running" this long after a stop has a job that hangs.
+const STOP_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Sends `job.cancel` and waits for the console's own answer of how the job ended: gone, or, when
+/// the stop came after the last file had its name, finished or failed (AVA1 1.0.33). It is asked
+/// for as long as it answers. Best effort: the user's stop must not wait on a console that is not
+/// there, and a lost session or an unexpected answer is `Unconfirmed`, never a guess.
+async fn stop_on_console(pool: &Pool, console: &str, jobref: &[u8], move_source: bool) -> Stopped {
+    let patience = if move_source {
+        STOP_UNANSWERED_MOVE
+    } else {
+        STOP_UNANSWERED
+    };
     let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), pool.session(console)).await
     else {
         return Stopped::Unconfirmed;
@@ -499,8 +528,10 @@ async fn stop_on_console(pool: &Pool, console: &str, jobref: &[u8]) -> Stopped {
         _ => return Stopped::Unconfirmed,
     }
     // The console unlists the job and stops its threads; clearing its leftovers while they
-    // still write would race them. Wait (bounded) until it says it no longer knows the job.
-    for _ in 0..20 {
+    // still write would race them. Wait until it says it no longer knows the job, or its end.
+    let since = Instant::now();
+    let mut unanswered = 0;
+    while since.elapsed() < STOP_WAIT {
         match tokio::time::timeout(
             Duration::from_secs(2),
             s.rpc(gen::METHOD_JOB_STATUS, jobref),
@@ -509,15 +540,26 @@ async fn stop_on_console(pool: &Pool, console: &str, jobref: &[u8]) -> Stopped {
         {
             Ok(Ok(r)) if r.status == gen::ERR_UNKNOWN_JOB => return Stopped::Gone,
             Ok(Ok(r)) if r.status == gen::STATUS_OK => {
-                if Status::decode(&r.body).ok().and_then(|st| st.state) == Some(1) {
-                    return Stopped::Finished;
+                unanswered = 0;
+                match Status::decode(&r.body) {
+                    Ok(st) if st.state == Some(1) => return Stopped::Finished,
+                    Ok(st) if st.state.is_some_and(|s| s > 1) => return Stopped::Failed(why(&st)),
+                    _ => {}
                 }
             }
+            Err(_) if unanswered + 1 < patience => unanswered += 1,
             _ => return Stopped::Unconfirmed,
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     Stopped::Unconfirmed
+}
+
+/// Why the console's job failed, in its words.
+fn why(st: &Status) -> String {
+    st.current
+        .clone()
+        .unwrap_or_else(|| "the console reported a failure".into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -549,6 +591,10 @@ fn copy_job(
         "files",
         "ava1 {kind} op {op_id} on {console}: {from} -> {to} (overwrite {overwrite})"
     );
+    let failed = |why: String| UploadFailure {
+        reason: "ava1_copy_failed".into(),
+        detail: format!("the console could not {kind} {from} to {to}: {why}"),
+    };
     let t0 = Instant::now();
     let outcome = crate::block_on(async {
         SessionGate::identity(pool)?;
@@ -574,8 +620,9 @@ fn copy_job(
                     }
                     .into());
                 }
-                return match stop_on_console(pool, console, &jobref).await {
+                return match stop_on_console(pool, console, &jobref, move_source).await {
                     Stopped::Finished => Ok(()),
+                    Stopped::Failed(why) => Err(failed(why).into()),
                     // The console confirmed it let go. Cleanup is allowed only when it had
                     // accepted this very copy; a copy whose first request was lost in flight
                     // may or may not have created anything, so its leftovers stay.
@@ -594,8 +641,12 @@ fn copy_job(
                     Stopped::Unconfirmed => Err(CopyCancelled {
                         clean: false,
                         note: Some(format!(
-                            "the {kind} was stopped here but the console did not confirm it stopped: it may still be finishing {from} -> {to}; nothing was deleted{}",
-                            if move_source { " and the source is untouched" } else { "" }
+                            "the {kind} was stopped here but the console did not confirm it stopped: it may still be finishing {from} -> {to}; {}",
+                            if move_source {
+                                "nothing was deleted from here, but at its end a move removes the source, so check both places"
+                            } else {
+                                "nothing was deleted"
+                            }
                         )),
                     }
                     .into()),
@@ -711,15 +762,7 @@ fn copy_job(
                 Some(_) => {
                     // The console ran the job and it failed; it is terminal. A re-issue
                     // would retire and restart it, which is the user's decision.
-                    let why = st
-                        .current
-                        .clone()
-                        .unwrap_or_else(|| "the console reported a failure".into());
-                    return Err(UploadFailure {
-                        reason: "ava1_copy_failed".into(),
-                        detail: format!("the console could not {kind} {from} to {to}: {why}"),
-                    }
-                    .into());
+                    return Err(failed(why(&st)).into());
                 }
             }
             // A stalled copy ends the job. Once every byte is durable the console may
@@ -766,6 +809,22 @@ mod tests {
             copy_job_id(&n, "/a", "b/c", false, false),
             copy_job_id(&n, "/ab", "/c", false, false)
         );
+    }
+
+    /// While this computer makes a dump's files permanent, nothing coming from the console is not
+    /// a console that has gone quiet.
+    #[test]
+    fn an_operation_that_saves_here_is_not_waiting_for_the_console() {
+        let id = 7_700_001;
+        let op = register_engine_op(id, "app_dump", "/a", "/b").unwrap();
+        op.progress(5, 10);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(op_snapshot(id).unwrap().silent_ms > 0);
+        op.saving(Some((3, 9)));
+        let s = op_snapshot(id).unwrap();
+        assert_eq!((s.saving, s.silent_ms), (Some((3, 9)), 0));
+        op.saving(None);
+        assert_eq!(op_snapshot(id).unwrap().saving, None);
     }
 
     // Two calls with the same operation id and paths must not share a console job.

@@ -12,6 +12,7 @@
  * Header-only and free of the ptrace / Sony code in cheats.c, so it builds and tests on the host. */
 #include <stddef.h>
 #include <string.h>
+#include <strings.h>
 
 static inline int cj_hex(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -125,6 +126,38 @@ static inline int cj_str_before(const char *json, const char *limit, const char 
 /* Any depth. */
 static inline int cj_str(const char *json, const char *key, char *out, size_t cap) {
     return cj_str_before(json, NULL, key, out, cap);
+}
+
+/* Whether an object has `"key":` at all, whatever its value. */
+static inline int cj_has_key(const char *json, const char *key) {
+    size_t klen = strlen(key);
+    for (const char *p = json; (p = strstr(p, key)); p += klen) {
+        const char *q = p + klen;
+        if (p == json || p[-1] != '"' || *q != '"') continue;
+        for (q++; *q == ' ' || *q == '\t' || *q == '\r' || *q == '\n'; q++) {}
+        if (*q == ':') return 1;
+    }
+    return 0;
+}
+
+/* 1 when a cheat's "module_name" is the game's own executable (#1417). Its offsets then count from
+ * where the game is loaded, as with no module_name at all. Looked up by that name it was never found:
+ * a PS5 game's executable has module handle 0, which is also what "no such module" looks like. */
+static inline int cj_module_is_exe(const char *name) {
+    const char *leaf = name ? strrchr(name, '/') : NULL;
+    leaf = leaf ? leaf + 1 : name;
+    return leaf && strcasecmp(leaf, "eboot.bin") == 0;
+}
+
+/* The module a location's offset counts from, given its "section" number: 0 is the game itself.
+ * Newer files name the memory section a location lies in ("sectionName", "sectionOffset") beside an
+ * "offset" that already counts from the start of the game, like one with no section at all. Their
+ * "section" is that section's number, not a module's (#1401). Of the 72 published files that have it
+ * (2026-12-28), 40 show it: code at a place without a section points at the others by exactly that
+ * offset. In the other 32 every place has a section; their offsets are all above 0x7F000000, too large
+ * to count from inside one module, as in plain files of many other games. */
+static inline int cj_loc_module(const char *location, int section) {
+    return cj_has_key(location, "sectionOffset") ? 0 : section;
 }
 
 /* p at the opening quote: the byte after the closing one, or NULL when the text ends first. */

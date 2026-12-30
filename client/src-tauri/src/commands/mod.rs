@@ -58,6 +58,7 @@ pub mod save_text_file;
 pub mod saves_screenshots;
 pub mod screenshot_convert;
 pub mod self_install;
+pub mod share_sheet;
 pub(crate) mod shell_error;
 pub mod smp;
 pub mod system_bars;
@@ -66,6 +67,7 @@ pub mod title_meta;
 pub mod update_android;
 pub mod update_fetch;
 pub mod update_files;
+pub mod update_sources;
 pub mod updates;
 pub mod usb_autoloader;
 pub mod user_config;
@@ -101,6 +103,17 @@ pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std:
     }
 }
 
+/// A folder's entries flushed to the disk, so a file just renamed in it keeps its new name through a
+/// power cut or a pulled USB drive. As far as it goes: Windows and some drives have no such flush.
+pub(crate) fn sync_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 // Glob imports pull in both the command fn and the `#[tauri::command]`-
 // generated `__cmd__<name>` helper macros need to find via `commands::*`.
 // Explicit lists break `generate_handler!`.
@@ -133,6 +146,7 @@ pub use save_text_file::*;
 pub use saves_screenshots::*;
 pub use screenshot_convert::*;
 pub use self_install::*;
+pub use share_sheet::*;
 pub use smp::*;
 pub use system_bars::*;
 pub use system_power::*;
@@ -140,6 +154,7 @@ pub use title_meta::*;
 pub use update_android::*;
 pub use update_fetch::*;
 pub use update_files::*;
+pub use update_sources::*;
 pub use updates::*;
 pub use usb_autoloader::*;
 

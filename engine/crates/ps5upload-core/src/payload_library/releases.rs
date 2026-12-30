@@ -33,6 +33,9 @@ pub(super) struct GithubAsset {
     pub(super) name: String,
     pub(super) browser_download_url: String,
     pub(super) size: u64,
+    /// GitHub's number for the file; 0 when the list has none (another host, an older cache).
+    #[serde(default)]
+    pub(super) id: u64,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -237,6 +240,7 @@ fn list_release(entry: &ResolvedEntry, refresh_error: Option<String>) -> Release
             name: file,
             browser_download_url: p.url.clone(),
             size: 0,
+            id: 0,
         }],
         html_url: p.homepage.clone(),
         prerelease: false,
@@ -392,10 +396,10 @@ impl Library {
             return Ok(list_release(&entry, None));
         }
         let cache_path = self.cache_path(&entry.id, "release.json");
-        if !force_refresh {
-            if let Some((release, age)) = read_cached::<GithubRelease>(&cache_path, true) {
-                return Ok(release_to_info(&entry, &release, age, None));
-            }
+        if force_refresh {
+            crate::internet::ask_again();
+        } else if let Some((release, age)) = read_cached::<GithubRelease>(&cache_path, true) {
+            return Ok(release_to_info(&entry, &release, age, None));
         }
         check_catalogue_host(&entry)?;
 
@@ -491,10 +495,10 @@ impl Library {
                 .map(|r| release_to_info(&entry, r, age, why.map(str::to_string)))
                 .collect()
         };
-        if !force_refresh {
-            if let Some((list, age)) = read_cached::<Vec<GithubRelease>>(&cache_path, true) {
-                return Ok(infos(&list, age, None));
-            }
+        if force_refresh {
+            crate::internet::ask_again();
+        } else if let Some((list, age)) = read_cached::<Vec<GithubRelease>>(&cache_path, true) {
+            return Ok(infos(&list, age, None));
         }
         check_catalogue_host(&entry)?;
 
@@ -541,6 +545,7 @@ mod tests {
             name: name.into(),
             browser_download_url: url.into(),
             size,
+            id: 0,
         }
     }
 
@@ -803,6 +808,7 @@ mod tests {
             name: n.into(),
             browser_download_url: format!("https://example/{n}"),
             size: 1,
+            id: 0,
         };
         let r = release_with(
             "v0.22",

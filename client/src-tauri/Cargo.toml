@@ -1,6 +1,6 @@
 [package]
 name = "ps5upload-desktop"
-version = "14.0.13"
+version = "14.0.18"
 description = "The all-in-one PS5 companion app."
 license = "GPL-3.0-or-later"
 edition = "2021"
@@ -17,7 +17,7 @@ blake3 = "1"
 
 [dependencies]
 # Same version as engine/Cargo.toml (the third_party/ava1 submodule's tag).
-ava1 = "=1.0.31"
+ava1 = "=1.0.33"
 # Tauri core + the native file dialogs. File reads/writes go through our
 # own commands (see commands/save_text_file.rs), and links open through
 # tauri-plugin-opener below.
@@ -62,11 +62,15 @@ open = "5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # SHA-256 of a downloaded update (commands/updates.rs). Same version the engine crates pull in.
 sha2 = "0.11"
+# The signature of a mirror's latest.json (commands/update_sources.rs). rustls already brings it on
+# every platform.
+ring = "0.17"
 
 # Engine core modules invoked directly in-process by Tauri commands
 # (no HTTP hop). Same workspace, different manifest root.
 # "mdns": console discovery, core's discover.rs.
 ps5upload-core = { path = "../../engine/crates/ps5upload-core", features = ["mdns"] }
+ps5upload-ava1 = { path = "../../engine/crates/ps5upload-ava1" }
 ps5upload-pkg = { path = "../../engine/crates/ps5upload-pkg" }
 
 # BLAKE3 for hash-stamping the extracted engine binary + payload.
@@ -187,6 +191,8 @@ gtk = "0.19"
 # This Windows' build number: a window has to be shown before its webview on some (pip_window.rs).
 [target.'cfg(windows)'.dependencies]
 windows-version = "0.101"
+# Esc before the web view sees it (commands/capture_guard.rs). Already in the tree through Tauri.
+webview2-com = "0.39"
 
 [dev-dependencies]
 # Matches the asset protocol's scope patterns the way Tauri does (asset_scope_tests in lib.rs).
@@ -251,5 +257,3 @@ opt-level = 3
 [patch.crates-io]
 # 32-bit fix: archive sizes stay u64 (third_party/sevenz-rust2/README.md, #434).
 sevenz-rust2 = { path = "../../third_party/sevenz-rust2" }
-# RUSTSEC-2026-0724 for the Tauri plugins, which are still on 5.x (third_party/zbus/README.md).
-zbus = { path = "../../third_party/zbus" }

@@ -977,7 +977,8 @@ Save Data → Automatic backups: choose a folder, how often to back up (**Back u
 minutes to a day; 10 minutes unless you change it) and how many versions to keep, then turn it on.
 Each round the engine copies each console's saves that changed since their last backup (a save
 written in the last few minutes waits for the next round); the next round starts that long after
-the last one ends. In the desktop app this runs while the
+the last one ends. While one runs, the activity indicator shows how far it is, whoever started it;
+click it to open **Backup progress**. In the desktop app this runs while the
 app runs; in Docker it runs all the time, with no browser open. Use a folder the container keeps,
 such as `/data/save-backups`, or a NAS share you mount into the container. To restore, close the
 game, then in Save Data press **Restore…** on the game's save (or open its page in PS5Upload and
@@ -1121,6 +1122,32 @@ phone or another computer?" below walks through it from start to finish.
   not to the computer in front of you. Everything that works on the PS5 itself is the same as on desktop.
 - `PS5UPLOAD_BASE_URL` hosts the app below a path (`/ps5/`) with the published image: see
   [REVERSE_PROXY.md](REVERSE_PROXY.md).
+
+**Q: The web UI runs behind my reverse proxy. What should I set?**
+Turn on **HTTP/2**. In nginx that is one line in the `server` block, next to `listen 443 ssl;`:
+
+```nginx
+http2 on;
+```
+
+(nginx 1.25.1 and newer; older ones take `listen 443 ssl http2;`.) Without it a browser opens only
+about six connections to the server at once, and slow answers, such as those about a PS5 that is
+switched off, make the rest of the page wait. Until 14.0.17 that could even look like a dead
+engine: the page said that it can't reach it while it was fine. Play, the phone controller and
+Play Together also need the WebSocket lines: [REVERSE_PROXY.md](REVERSE_PROXY.md) has a whole
+example.
+
+**Q: Does the engine need the internet?**
+No. Uploads, installs, saves, files and everything else between PS5Upload and your PS5 work without
+it, so you can keep a Docker container off the internet. What comes from the internet is missing
+then: names and covers of games that neither your PS5 nor the app knows yet, the cheat lists,
+payload downloads, and the check for a new version. Names and covers that are already known still
+show.
+
+When a site can't be reached, the engine leaves it alone for one minute, then two, then five, so
+nothing waits for it. Once the internet is back, missing names and covers come by themselves within
+about five minutes. To ask right away, press **Refresh** in **Save Data**, **Scan** in the
+**Collection**, or search again in **Cheats**.
 
 **Q: How do I use PS5Upload from my phone or another computer?**
 Run PS5Upload on one machine, for example a Mac tucked away next to the router, and use the whole
@@ -1306,6 +1333,20 @@ On stripped installs (LTSC, Windows Server without Desktop
 Experience, some N/KN editions), install WebView2 once from
 <https://developer.microsoft.com/microsoft-edge/webview2/>.
 One-time; runtime is shared across every WebView2 app you'll ever run.
+
+**If the setup stops with "Failed to install WebView2! The app can't run without it"**, Windows
+doesn't have WebView2 yet, and the setup couldn't download or install it from Microsoft. The usual
+reasons are no internet, a firewall, VPN or proxy that blocks Microsoft's download, or a Windows
+that is too old:
+
+1. Press **Show details** in the setup. It says whether the download or the installation failed.
+2. Open <https://developer.microsoft.com/microsoft-edge/webview2/>, and under **Evergreen Standalone
+   Installer** download the file for your PC (**x64** for most). It holds everything and needs no
+   internet while it installs. You can fetch it on another computer and bring it over on a USB stick.
+3. Run it, restart Windows, then start the PS5Upload setup again.
+
+Windows 7, 8 and 8.1 can't run the current WebView2, so PS5Upload doesn't work there. Use Windows 10
+or 11, or run the engine in Docker on another computer and open its web page in a browser.
 
 **If Windows shows "Windows protected your PC" (SmartScreen)** —
 the app isn't signed with a paid code-signing certificate, so
@@ -1647,6 +1688,14 @@ iPhone stays signed in to your main account; the spare one is only typed into th
 With a free Apple ID an app runs for 7 days at a time. AltStore re-signs it automatically while
 your computer runs AltServer on the same Wi-Fi (or tap **Refresh All** in AltStore). If you let it
 lapse, the app will not open until you refresh it; your settings stay.
+
+**Q: GitHub is slow or blocked where I am. Where else can I download PS5Upload?**
+From SourceForge: https://sourceforge.net/projects/phantomptr/files/PS5Upload/. Open the folder with the highest version number and take the
+file for your computer or phone. They are the same files as on GitHub, copied there shortly after each
+release.
+
+GitHub 下载慢或打不开时，可以从上面的 SourceForge 链接下载：打开版本号最大的文件夹，选择适合你的电脑或手机的文件。
+文件与 GitHub 上的完全相同。
 
 **Q: Can AltStore, SideStore or Feather update the app for me?**
 Yes. Add this source once, and the app shows up there with its updates:
@@ -2070,6 +2119,12 @@ compressed it takes less room on the PS5. It needs free space on this computer f
 while it is built; **Delete the image from this computer once it is on the PS5** cleans that up.
 In **Workshop**, a finished image also has **Upload to PS5**.
 
+**Q: Can the PS5 go into rest mode by itself when my uploads are done?**
+Yes. Turn on **Settings › This PS5 › Put the PS5 in rest mode after uploads finish**. When this PS5's
+upload queue is done, the app asks it to rest, but only if at least one upload went through: not
+after **Stop**, and not when everything failed. It is off by default. The computer can shut down by
+itself too: see "Can my computer shut down when the Workshop's queue is done?".
+
 **Q: Can I wake the PS5 from standby, or turn it off, from the app?**
 Yes. **Home** has **Rest mode**, **Reboot**, and **Shut down** buttons, and when the console is
 asleep its card in **Connection** has a **Wake** button.
@@ -2427,7 +2482,7 @@ direct Edit files action is not offered for compressed containers. A successful 
 does not establish that a firmware permits writable mounting.
 
 **Q: Can I look inside a game image without mounting it on the PS5?**
-Yes: **Workshop → Look Inside** opens any image ps5upload reads (`.exfat`, `.ffpkg`,
+Yes: **Workshop → View or edit an image** opens any image ps5upload reads (`.exfat`, `.ffpkg`,
 `.ffpfs`, `.ffpfsc` and debug `.pkg`) that is on the machine the engine runs on, without a
 mount, wherever the engine runs. Browse its folders with their sizes and save any file or
 folder to the computer (checked against the image). For images (not packages) you can also add,
@@ -3079,8 +3134,8 @@ after the game's content ID, which is the name a PS5 uses itself.
 
 **Q: Can my computer shut down when the Workshop's queue is done?**
 Yes, in the desktop app: turn on **Shut down this computer when everything is done** in the queue. It
-also waits for uploads, installs and a running stream, and shows a countdown of a minute first, so you
-can still stop it.
+also waits for uploads, installs, a running save backup and a running stream, and shows a countdown of
+a minute first, so you can still stop it.
 
 **Q: How do I convert a game to zstd packs (the smallest size)?**
 It's in **Convert**, in every desktop build (Windows, macOS, Linux) and the Docker image; no extra
@@ -3287,6 +3342,8 @@ people do there, most common first:
   for the save to sit still). **Restore…** lists the game's backups; Restore puts one back.
 - **Put a save on another account on this PS5**: **Copy to… › Another user on this PS5** (see
   below).
+- **Go on from another PS5's backup**, also while that PS5 is off: **Restore to another PS5…** on
+  the backup (see below).
 - **Take a save to another PS5, or give it to a friend**: **Copy to… › Save as a file for a
   friend or another PS5**, then on the other PS5 **Copy to… › Load a save file**.
 - **Use a save you downloaded** (a 100% save, say): **Copy to… › Load a save file**, if it was
@@ -3318,8 +3375,8 @@ and the message names the part: play on as that user until the game saves it, th
 To take a save to another PS5 instead, use **Save as a file for a friend or another PS5**.
 
 **Q: Can a friend's save work on my PS5 under my account?**
-Experimental, from 10.0.1, PS5 saves only. A save is encrypted for the PS5 that made it and records
-the account it belongs to, so copying your friend's save files over, or switching to their account
+Experimental, from 10.0.1, PS5 saves only. A save is encrypted and records the account it belongs
+to, so copying your friend's save files over, or switching to their account
 ID, doesn't work. Instead your
 friend picks **Copy to… › Save as a file for a friend or another PS5** on the save in Save Data:
 the app saves every part of the save, decrypted, as one `.zip` without the owner's account
@@ -3343,10 +3400,9 @@ first.
 
 - **To another user on this PS5:** yes. **Copy to…** on the save, or **Restore to another user…** on
   a backup (that account must have a save of the game).
-- **To another PS5:** yes, with **Copy to… › Save as a file for a friend or another PS5**, on the PS5
-  that has it. A plain backup won't do: a PS5 save's encryption key is sealed for the console that
-  made it, so an encrypted backup only opens on that PS5. A backup notes the PS5 it was made on (when
-  Remote Play is on), and restoring one made on another PS5 is refused before anything changes.
+- **To another PS5:** yes. With both on, **Copy to… › Another console**. With the first one off,
+  from a backup of it: see the next question. Or as a file, with **Copy to… › Save as a file for a
+  friend or another PS5**.
 - **To another version of a PS4 game** (another region, or the digital edition of a disc): yes, with
   **Copy to… › Another version of this game** on the save. Start the other version once as the same
   user and save, in every slot the save uses: its save is backed up, then replaced by a copy of this
@@ -3362,6 +3418,36 @@ PS4-format restore has unresolved reliability reports. Closing the game or
 restarting the console may help some cases, but is not a verified fix. If a restore
 still fails, include the title ID, game/app/helper versions, backup origin, whether
 the account and console match, and the exact error or a bug-report bundle.
+
+**Q: Can I restore a backup from one PS5 to another while the first one is off?**
+
+Yes, for PS5 saves, with the backups in your backup folder or on your network share. This is new and
+not tried on a real PS5 yet.
+
+1. In **Save Data**, find the backup. With the PS5 you want to play on selected, press **Restore…**
+   on the game, or open **Backed up, not on this PS5**. Backups from your other PS5s say which one
+   they're from. With the PS5 that is off selected, look under **Backed-up saves**.
+2. Press **Restore to this PS5…**, or **Restore to another PS5…** and pick the PS5.
+3. Pick the user who gets the save, and confirm. The game must be closed on that PS5.
+
+What happens: the PS5 first tries to open the backup. If it can't, it stops there and your saves are
+not touched. Then the save there now is backed up, and the one from the backup becomes that user's.
+If a step fails, the save there before is put back. A user with no save of this game gets one, if
+they have saved any PS5 game on that PS5 before.
+
+Good to know:
+
+- **Different firmware:** we don't know if it works. A backup may not open on a PS5 with another
+  firmware, or it opens and the game still doesn't accept the save. If the game says the save is
+  corrupted, close it and restore the backup made just before (**Restore…**, "Before a shared save"
+  or "Before a copy").
+- **The game** must have the same title ID (PPSA number) on both PS5s.
+- **PS4 saves** can't be restored to another PS5 yet.
+- **Backups that don't say which PS5 they're from:** a PS5 tells its ID only while **Remote Play** is
+  turned on in its settings, so these show no PS5's name. They can be restored too. On the PS5 you
+  want to play on they're listed as from a user who isn't on this PS5. **Restore** makes the save the
+  user's there as well: the save there now is backed up first, and put back if the backup can't be
+  opened.
 
 **Q: Where does an Android save backup go?**
 
@@ -4225,8 +4311,10 @@ start, every device gets a short note when someone starts, and **Connection › 
 as that device's activity. Starting on a second device ends the first one's session.
 
 On the keyboard, **Esc** is Circle. In full screen a quick press is still Circle, and holding Esc
-leaves full screen (so backing out of a game menu never drops you out of full screen). In Safari
-and Firefox the browser itself leaves full screen on any Esc; use Backspace for Circle there.
+leaves full screen (so backing out of a game menu never drops you out of full screen). With
+**Keyboard & mouse** on, a quick Esc in full screen is the PS5 keyboard's Esc, and the PS5 keeps your
+keyboard and mouse. If the mouse pointer shows after Esc, press any key or click the picture once.
+In Safari and Firefox the browser itself leaves full screen on any Esc; use Backspace for Circle there.
 
 On a phone or tablet the Play page is view only: the picture shows, but taps never reach
 the console. **Full screen** is where the on-screen controller is (and the Controller / Touchpad
@@ -4260,6 +4348,10 @@ active and its account ID, in hex and in the base64 form Remote Play uses. A use
 from its row. Account slots that hold no user are listed under **Other account slots**. Restart
 the PS5 to see a new avatar or name there. To add a user, do it on the PS5: Switch User, then Add
 User.
+
+**Q: There is a white tick next to my name on the PS5 since I changed the avatar.**
+Older versions of PS5Upload marked the profile as officially verified by mistake. Update the app,
+apply your avatar once more in **Accounts › Users**, and restart the PS5.
 
 **Q: The PS5 won't let me turn on its own Remote Play setting.**
 The PS5 offers Settings › System › Remote Play only to an account signed in to PlayStation
@@ -5330,21 +5422,39 @@ truth), change only the lines you translate, then run `npm run i18n:hashes` and 
 PRs welcome.
 
 **Q: Why is my anti-virus flagging the app?**
-Tauri apps often trigger false positives because they bundle a
-small web runtime. Release builds are unsigned (no paid certs), so
-Windows SmartScreen and macOS Gatekeeper will warn on first run
-until the binary accumulates reputation. Click "More info → Run
-anyway" (Windows) or right-click → Open (macOS) once. Grab the
-download straight from the
-[Releases page](https://github.com/phantomptr/ps5upload/releases)
-(not a mirror) and report any AV false positive to your vendor.
+If your virus scanner calls PS5Upload a virus (for example "Wacatac" in Microsoft Defender or
+"Trojan-Dropper" in Kaspersky), it is most likely a false alarm. The release files are not signed with
+a paid certificate, and each new version is a file the scanner has never seen. It then usually
+guesses from what a program looks like, rather than recognizing a known virus. Names that end in
+`!ml` or start with `HEUR:` are such guesses. Kaspersky has also put some of our files on its list by
+name, 14.0.14 among them; only Kaspersky can take that back. Windows SmartScreen and macOS warn too
+when you open the app for the first time: "More info → Run anyway" on Windows, right-click → Open on
+a Mac.
 
-Every release file is scanned with ClamAV before it is published, and each one carries a
-GitHub build attestation: proof that it was built by this repository's release workflow from
-the tagged source and not changed since. With the [GitHub CLI](https://cli.github.com) you can
-check a download yourself:
-`gh attestation verify PS5Upload-<ver>-win-x64.zip -R phantomptr/ps5upload`. If that passes, a
-single vendor's flag is a false positive; please report it to that vendor (and tell us which).
+Don't take our word for it. Check that your file is the one we published:
+
+1. Download it only from the
+   [Releases page](https://github.com/phantomptr/ps5upload/releases), never from a mirror, a chat or a
+   comment.
+2. Compare its SHA-256 with the one the release page shows beside the file (under **Assets**).
+   Windows: `certutil -hashfile <file> SHA256` in a Command Prompt. macOS: `shasum -a 256 <file>`. Linux:
+   `sha256sum <file>`. If the two differ, delete the file.
+3. For more certainty, use the [GitHub CLI](https://cli.github.com):
+   `gh attestation verify PS5Upload-<ver>-win-x64.zip -R phantomptr/ps5upload`. It proves that the file
+   was built by this repository's release workflow from the tagged source and not changed since.
+
+Every release file is also scanned with ClamAV before it is published. If your file passes the
+checks above, please report the false alarm, so that it goes away for everyone:
+
+- Microsoft Defender: [submit the file](https://www.microsoft.com/en-us/wdsi/filesubmission) and say
+  that you believe it is clean.
+- Kaspersky: upload it to [opentip.kaspersky.com](https://opentip.kaspersky.com/) and press **Submit to
+  reanalyze** on the result page.
+- Any other scanner: its maker has a page for false positives too. Tell us which one it was.
+
+**We never ask you to paste a command into PowerShell or a terminal to fix the app.** If a comment, a
+message or a video does, it is a scam, also when it uses our name. The commands above only read the file,
+and you can leave them out.
 
 **Q: How do updates work?**
 With **Check for updates automatically** on (it is, unless you turned it off) the app checks GitHub
@@ -5359,6 +5469,14 @@ how you installed it:
 | Bazzite, Silverblue (rpm-ostree) | **Settings → Updates** shows the command to run; it applies after a reboot |
 | Android | **Settings → Updates** downloads it and Android asks you to confirm |
 | iPhone | Through a source: see "Can AltStore, SideStore or Feather update the app for me?" |
+
+In some networks github.com doesn't answer. After 8 seconds the app then gets the same release from
+GitHub's other address, api.github.com, and a download that breaks off goes on from there.
+
+If that address doesn't answer either, the app goes on to SourceForge. You can also choose it yourself:
+**Settings**, then **Update from**: Automatic, GitHub or SourceForge. From SourceForge the app only takes
+updates that carry our signature, and it checks every file before it installs it. To download by hand:
+https://sourceforge.net/projects/phantomptr/files/PS5Upload/ (the same files as on GitHub).
 
 **Settings → Updates** has the switches: **Check for updates automatically**, **Install updates when
 I quit**, **Install updates automatically** (the app restarts by itself once nothing is transferring)

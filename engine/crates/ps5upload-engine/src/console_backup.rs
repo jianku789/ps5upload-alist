@@ -200,7 +200,20 @@ pub struct Status {
     /// The backup folder made or read.
     pub dir: String,
     pub outcomes: Vec<Outcome>,
+    /// How many of `outcomes` failed: a run that ended `done` can have left some behind.
+    pub failed: usize,
     pub error: Option<String>,
+}
+
+impl Status {
+    fn counted(mut self) -> Self {
+        self.failed = self
+            .outcomes
+            .iter()
+            .filter(|o| o.result == "failed")
+            .count();
+        self
+    }
 }
 
 #[derive(Default)]
@@ -501,7 +514,9 @@ pub fn prune(dir: &Path) -> u64 {
 fn write_manifest(root: &Path, m: &Manifest) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
     let tmp = root.join(format!("{MANIFEST}.tmp"));
+    // On the disk before it takes the name: a power loss right after must not leave an empty list.
     std::fs::write(&tmp, text)
+        .and_then(|()| crate::save_backup::sync_file(&tmp))
         .and_then(|()| std::fs::rename(&tmp, root.join(MANIFEST)))
         .map_err(|e| crate::state_io::describe("the backup folder", root, &e))
 }
@@ -1024,13 +1039,15 @@ pub async fn post_restore(Json(b): Json<RestoreBody>) -> Response {
     answer(r)
 }
 
-/// `GET /api/console-backup/status`.
+/// `GET /api/console-backup/status`. `failed` says how many of `outcomes` failed; the run's own
+/// `state` is `done` then too.
 pub async fn get_status() -> Response {
     let s = shared()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .status
-        .clone();
+        .clone()
+        .counted();
     Json(s).into_response()
 }
 
@@ -1055,6 +1072,25 @@ mod tests {
         });
         assert_eq!((r, asked.get()), (Ok(()), 3));
         assert!(refuse_unless_free(Duration::from_millis(30), || true).is_err());
+    }
+
+    #[test]
+    fn the_status_says_how_many_failed() {
+        let s = Status {
+            state: "done".into(),
+            outcomes: vec![
+                outcome(GROUP_OTHER, "/data/a", Ok(())),
+                outcome(GROUP_OTHER, "/data/b", Err("no space".into())),
+                outcome(
+                    GROUP_SAVES,
+                    "CUSA90021",
+                    Err("Kim has no save of this".into()),
+                ),
+            ],
+            ..Status::default()
+        };
+        let v = serde_json::to_value(s.counted()).unwrap();
+        assert_eq!((&v["state"], &v["failed"]), (&json!("done"), &json!(1)));
     }
 
     #[test]

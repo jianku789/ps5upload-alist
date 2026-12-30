@@ -86,6 +86,8 @@ let listening = false;
 let endReason = "none";
 /** Inside releaseCapture: a lock change it causes is not the browser's own end. */
 let inRelease = false;
+/** Asked when the browser ends a lock itself: true when `el` keeps the keyboard. */
+let keepsKeys: ((el: Element) => boolean) | null = null;
 
 function set(next: Partial<CaptureState>): void {
   const s = { ...state, ...next };
@@ -136,18 +138,25 @@ function onLockChange(): void {
   if (locked && (locked === pending || locked === state.el)) {
     clearTimer();
     pending = null;
+    hideCursor(null); // the lock hides it
     // A lock that came late wins over the grab.
-    if (grabOn) {
-      hideCursor(null);
-      runGrab(false);
-    }
+    if (grabOn) runGrab(false);
     set({ kind: "lock", el: locked, failed: false });
     return;
   }
   if (!locked && state.kind === "lock") {
     lastScreen = null;
+    const el = state.el;
     if (!inRelease) endReason = "browser";
-    set({ kind: "none", el: null, engaged: null });
+    // Esc in full screen (useNativeKbm.ts): the picture keeps the keyboard, and the mouse as a
+    // browser that captures nothing gives it, until the lock is back. The game still has the mouse,
+    // so this computer's cursor stays hidden over the picture: it came back with every Esc, over
+    // the game's own menu (#1414).
+    if (!inRelease && el && keepsKeys?.(el)) {
+      hideCursor(el as HTMLElement);
+      set({ kind: "none", el: null, failed: true });
+    }
+    else set({ kind: "none", el: null, engaged: null });
   }
 }
 
@@ -167,6 +176,15 @@ export function captureState(): CaptureState {
  *  ended its own lock). */
 export function captureEndReason(): string {
   return endReason;
+}
+
+/** Who says whether a lock the browser ended itself leaves the keyboard with the picture; returns
+ *  the undo. */
+export function onBrowserUnlock(fn: (el: Element) => boolean): () => void {
+  keepsKeys = fn;
+  return () => {
+    if (keepsKeys === fn) keepsKeys = null;
+  };
 }
 
 export function subscribeCapture(fn: () => void): () => void {
@@ -269,6 +287,7 @@ export function _resetCaptureForTest(opts: { grab?: NativeGrab; desktop?: boolea
   subs.clear();
   listening = false;
   endReason = "none";
+  keepsKeys = null;
 }
 
 /** Tests: waits for queued grab calls. */

@@ -3,7 +3,7 @@ import { useAsk } from "./ask/useAsk";
 import { useCollectionStore } from "../state/collection";
 import { gamePath } from "../lib/gamePage";
 import { gamesApi, type InstalledGame } from "../api/games";
-import { checkForUpdatesNow } from "../layout/UpdateCheckButton";
+import { checkForUpdatesNow, SETTINGS_UPDATES } from "../layout/UpdateCheckButton";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { ArrowRight, Search } from "lucide-react";
@@ -29,7 +29,7 @@ import {
   type NavItem,
 } from "../layout/navItems";
 import { useNavSidebarStore } from "../state/navSidebar";
-import { isMacOrLinuxDesktop } from "../lib/platform";
+import { isIOS, isMacOrLinuxDesktop } from "../lib/platform";
 
 /**
  * Command palette — Cmd/Ctrl+K. Lists navigation targets and a small
@@ -76,6 +76,22 @@ const NAV_KEYWORDS: Record<string, string[]> = {
   "/shell": ["terminal"],
   "/faq": ["help"],
 };
+
+/** The Workshop's image editor. "Workshop" as the answer to "edit image" did not say that it is there. */
+export const IMAGE_EDITOR = "/workshop?view=inside";
+export const IMAGE_EDITOR_KEYWORDS = [
+  "edit image",
+  "edit exfat",
+  "exfat",
+  "ffpkg",
+  "ffpfs",
+  "ffpfsc",
+  "look inside",
+  "open image",
+  "replace file",
+  "extract",
+  "backport",
+];
 
 interface Command {
   id: string;
@@ -233,6 +249,7 @@ function useCommands(
       ...screens.map((i) => nav(i.to, i.key, i.fallback, NAV_KEYWORDS[i.to])),
       // Tabs worth jumping to directly.
       nav("/payloads?tab=send", "payloads_tab_send", "Send payload", ["send payload"]),
+      nav(IMAGE_EDITOR, "workshop_edit_image", "View or edit an image", IMAGE_EDITOR_KEYWORDS),
       // Logs and Audit log are tabs of Activity & logs; About and What's new tabs of Help.
       nav("/tasks?tab=logs", "logs", "Logs", ["errors", "app log"]),
       nav("/tasks?tab=logs&log=kernel", "logs_tab_kernel", "Kernel log", ["dmesg", "klog"]),
@@ -242,6 +259,19 @@ function useCommands(
       // Desktop and mobile only: the web page updates with the engine that serves it.
       ...(isTauriEnv()
         ? [
+            // The iPhone app can't install an update itself, so it has nothing to choose.
+            ...(isIOS()
+              ? []
+              : [
+                  nav(SETTINGS_UPDATES, "update_from_label", "Update from", [
+                    "sourceforge",
+                    "github",
+                    "mirror",
+                    "镜像",
+                    "鏡像",
+                    "download source",
+                  ]),
+                ]),
             {
               id: "update:check",
               label: tr("update_check_button", undefined, "Check for updates"),
@@ -249,7 +279,7 @@ function useCommands(
               group: "Window" as const,
               run: () => {
                 close();
-                void checkForUpdatesNow(tr, () => navigate("/settings"));
+                void checkForUpdatesNow(tr, () => navigate(SETTINGS_UPDATES));
               },
             },
           ]

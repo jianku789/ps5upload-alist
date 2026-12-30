@@ -148,9 +148,16 @@ export async function appIdle(): Promise<boolean> {
   if (useRemotePlayStore.getState().stream) return false;
   if (activeJoin()) return false;
   if (isLive(useGoLiveStore.getState().status?.live)) return false;
-  return !Object.values(useTransferStore.getState().phasesByHost).some(
-    (p) => p.kind === "starting" || p.kind === "running",
-  );
+  if (Object.values(useTransferStore.getState().phasesByHost).some((p) => p.kind === "starting" || p.kind === "running"))
+    return false;
+  // A save backup the schedule started: a hidden window may not have looked for one.
+  const [{ engineIsOnThisDevice }, { lookAtSaveBackups }] = await Promise.all([
+    import("./engine"),
+    import("./saveBackupRuns"),
+  ]);
+  if (!engineIsOnThisDevice()) return true;
+  await lookAtSaveBackups();
+  return !busyTasks(useTaskStore.getState().tasks);
 }
 
 /** How often an app left running looks whether its daily check is due. */
@@ -255,7 +262,7 @@ function notifyUpdate(result: UpdateCheck, ready: boolean) {
           undefined,
           "Downloaded in the background. It installs when you quit PS5Upload, or choose Restart now.",
         ),
-        link: "/settings",
+        link: "/settings#updates",
       },
     );
   } else {
@@ -268,7 +275,7 @@ function notifyUpdate(result: UpdateCheck, ready: boolean) {
           undefined,
           "A newer version of PS5Upload is ready. Open Settings → Updates to download it.",
         ),
-        link: "/settings",
+        link: "/settings#updates",
       },
     );
   }
@@ -669,7 +676,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => {
                   { version: last.version },
                   `v${last.version} couldn't be installed, so PS5Upload is still on the old version.`,
                 ),
-                link: "/settings",
+                link: "/settings#updates",
               },
             );
           }
@@ -1093,7 +1100,7 @@ function trayClosedHint() {
     "PS5Upload is still running in the tray. Quit it from the tray icon to install the update, or open it and choose Restart now.",
   );
   const foreground = appIsForeground();
-  pushNotification("info", title, { body, link: "/settings" });
+  pushNotification("info", title, { body, link: "/settings#updates" });
   // The inbox mirrors to the system only in the background; a hidden window some systems still
   // report as focused gets it here, since the window that would show the inbox is gone.
   if (foreground && useNotificationsStore.getState().osNotifyEnabled) {

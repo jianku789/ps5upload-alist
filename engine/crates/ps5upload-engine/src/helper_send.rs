@@ -453,6 +453,16 @@ pub(crate) fn book_of(host: &str) -> Book {
         .unwrap_or_default()
 }
 
+/// The consoles a helper was sent to that said which they are: `(address, id)`.
+pub(crate) fn console_ids() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = books()
+        .iter()
+        .filter_map(|(addr, b)| Some((addr.clone(), b.host_id.clone()?)))
+        .collect();
+    out.sort();
+    out
+}
+
 /// The status route answered for `console`.
 pub(crate) fn after_status_ok(console: &str, status: &Value) {
     with_book(console, |b| ((), note_status_ok(b, status)));
@@ -1173,9 +1183,9 @@ mod tests {
         use std::io::Read;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let host = format!("127.0.0.1:{port}");
-        // The gate sends to :9021; this test drives the pieces it is made of instead.
-        let console = console_host(&host);
+        // The gate sends to :9021; this test drives the pieces it is made of instead. A name of its
+        // own: another test sends to 127.0.0.1, and its send held these two back.
+        let console = "two-sends.invalid".to_string();
         let lock = crate::elfldr_guard::loader_lock(&console);
         let accepted = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();

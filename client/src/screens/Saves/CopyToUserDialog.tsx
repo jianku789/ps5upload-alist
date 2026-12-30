@@ -6,6 +6,7 @@ import { Check, UserRound } from "lucide-react";
 import { Button, Modal } from "../../components";
 import { useTr, type Translator } from "../../state/lang";
 import type { CopyTarget } from "./copyTargets";
+import { notActivatedNote } from "./notActivated";
 import { userHex } from "./saveUsers";
 import { humanizeCaught } from "../../lib/humanizeError";
 
@@ -48,6 +49,8 @@ export interface CopyViewProps {
   source: CopySource;
   targets: CopyTarget[];
   state: CopyState;
+  /** Said before it is confirmed (a backup from another PS5). */
+  note?: string;
   onPick: (t: CopyTarget) => void;
   onConfirm: () => void;
   onBack: () => void;
@@ -59,7 +62,7 @@ export function targetName(t: CopyTarget, tr: Translator): string {
 }
 
 /** The dialog's content for one step (no state of its own). */
-export function CopyToUserView({ game, source, targets, state, onPick, onConfirm, onBack, onClose }: CopyViewProps) {
+export function CopyToUserView({ game, source, targets, state, note, onPick, onConfirm, onBack, onClose }: CopyViewProps) {
   const tr = useTr();
   const restore = source.kind === "backup";
   if (state.step === "pick") {
@@ -73,6 +76,7 @@ export function CopyToUserView({ game, source, targets, state, onPick, onConfirm
         <ul className="flex flex-col gap-1">
           {targets.map((t) => {
             const name = targetName(t, tr);
+            const note = notActivatedNote(t, tr);
             return (
               <li key={t.uid}>
                 <button
@@ -92,6 +96,11 @@ export function CopyToUserView({ game, source, targets, state, onPick, onConfirm
                           ? tr("save_backup_restore_new_hint", undefined, "No save of this game yet. The backup becomes this user's save.")
                           : tr("saves_copy_new_hint", undefined, "No save of this game yet. The copy becomes this user's save.")}
                     </span>
+                    {note && (
+                      <span className="mt-0.5 block text-xs text-[var(--color-warn)]" data-testid="copy-user-not-activated">
+                        {note}
+                      </span>
+                    )}
                   </span>
                 </button>
               </li>
@@ -135,6 +144,11 @@ export function CopyToUserView({ game, source, targets, state, onPick, onConfirm
                   "Give {target} the backup of {game} from {when}? {target} has no save of this game yet, so nothing is replaced.",
                 )}
         </p>
+        {note && (
+          <p className="text-xs text-[var(--color-warn)]" data-testid="copy-user-note">
+            {note}
+          </p>
+        )}
         <div className="flex flex-wrap justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={onBack}>
             {tr("saves_copy_back", undefined, "Back")}
@@ -219,9 +233,11 @@ export default function CopyToUserDialog({
   onClose,
   onDone,
   title,
+  note,
 }: {
   /** Instead of the usual title (another console, not another user). */
   title?: string;
+  note?: string;
   game: string;
   source: CopySource;
   targets: CopyTarget[];
@@ -263,6 +279,7 @@ export default function CopyToUserDialog({
         source={source}
         targets={targets}
         state={state}
+        note={note}
         onPick={(t) => go({ type: "pick", target: t })}
         onConfirm={() => void confirm()}
         onBack={() => go({ type: "back" })}

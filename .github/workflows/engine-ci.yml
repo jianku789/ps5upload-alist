@@ -333,7 +333,7 @@ jobs:
           restore-keys: ${{ runner.os }}-engine-test-${{ matrix.part }}-${{ steps.cache-key.outputs.rust }}-
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
 
@@ -567,7 +567,7 @@ jobs:
           restore-keys: ${{ runner.os }}-engine-test-libs-${{ steps.cache-key.outputs.rust }}-
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
 
@@ -855,7 +855,7 @@ jobs:
       # like the cargo caches above (a PR's own entries would be visible to that PR alone);
       # a PR reads main's. A cache sccache cannot reach is a miss, never a failed build.
       - name: Install sccache
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: sccache@0.21.0
 
@@ -1216,8 +1216,7 @@ jobs:
         run: npm run build:vite
 
       - name: Install Playwright Chromium
-        working-directory: client
-        run: npx playwright install --with-deps chromium
+        run: bash scripts/ci-chromium.sh
 
       - name: Internet Play, end to end
         working-directory: client
@@ -1268,8 +1267,7 @@ jobs:
         run: npm run build:vite
 
       - name: Install Playwright Chromium
-        working-directory: client
-        run: npx playwright install --with-deps chromium
+        run: bash scripts/ci-chromium.sh
 
       - name: Build the console page for its browser test
         working-directory: client
@@ -1339,8 +1337,7 @@ jobs:
         run: npm run build:vite
 
       - name: Install Playwright Chromium
-        working-directory: client
-        run: npx playwright install --with-deps chromium
+        run: bash scripts/ci-chromium.sh
 
       - name: The What's new and FAQ screens in the browser
         working-directory: client
@@ -1379,7 +1376,7 @@ jobs:
           node-version: 26
           check-latest: true
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-audit,cargo-deny
       - name: Install gitleaks (checksum-verified release)
@@ -1486,7 +1483,7 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-llvm-cov
 
@@ -1495,7 +1492,7 @@ jobs:
       # ~26 of this job's ~32 min). engine/.config/nextest.toml still serializes the
       # timing-sensitive binaries.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
 
@@ -1611,6 +1608,12 @@ jobs:
           LLVM_CONFIG: /usr/bin/llvm-config-23
         run: make payload
 
+      - name: The stored elfldr is what its sources build
+        env:
+          PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+          LLVM_CONFIG: /usr/bin/llvm-config-23
+        run: make check-elfldr
+
       - name: Lockfile guard (client/package-lock.json keeps its libc fields)
         run: make test-root
 
@@ -1672,7 +1675,8 @@ jobs:
   # On Linux with clang (the Makefile's SELFTEST_CC there; GCC's -Wformat-truncation rejects files
   # clang accepts). It ran on macOS only until 14.0.4, whose release waited about an hour for three
   # Macs that GitHub did not have; every test passes on both. `-o payload` reuses
-  # the ELFs the payload job built instead of needing the PS5 SDK + LLVM here.
+  # the ELFs the payload job built instead of needing the PS5 SDK + LLVM here; the payload job ran
+  # check-elfldr too.
   # ─────────────────────────────────────────────────────────────────────
   payload-selftests:
     name: payload host self-tests (${{ matrix.os }})
@@ -1710,7 +1714,7 @@ jobs:
       - name: make test-payload
         env:
           PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-payload-sdk
-        run: make -o payload test-payload
+        run: make -o payload -o check-elfldr test-payload
 
   # ─────────────────────────────────────────────────────────────────────
   # Stress gate: each test this PR adds or changes, 20 runs (quiet, CPUs busy, slowed down), payload
@@ -1793,7 +1797,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: steps.plan.outputs.rust == 'true'
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
 

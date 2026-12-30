@@ -8,6 +8,7 @@
 //! runtime" behaviour — C15).
 
 mod archive_time;
+mod arrivals;
 
 /// The next step through `left` bytes, at most `cap`: never zero while bytes are left. The
 /// remainder is a u64 and is capped before it becomes a usize: cast first, a remainder that is a
@@ -30,6 +31,7 @@ pub mod c2c_record;
 pub mod console;
 pub mod copy;
 pub mod download;
+pub mod helper_probe;
 mod kept;
 pub mod mgmt;
 pub mod mgmt_convert;

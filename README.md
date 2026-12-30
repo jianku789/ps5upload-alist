@@ -282,7 +282,7 @@
 ## Start in three steps
 
 1. **Jailbreak your PS5** and keep an ELF loader running on port **9021**.
-2. **[Download PS5Upload](https://github.com/phantomptr/ps5upload/releases/latest)**, open **Connection** and press **Add a PS5**.
+2. **[Download PS5Upload](https://github.com/phantomptr/ps5upload/releases/latest)** (GitHub slow or blocked? [SourceForge](https://sourceforge.net/projects/phantomptr/files/PS5Upload/)), open **Connection** and press **Add a PS5**.
 3. Press **Check**, then **Send helper**. That's it: play, upload and manage.
 
 More about each step is in [Quick start](#quick-start). Stuck? The [help](https://ps5upload.phantomptr.com/faq/) has hundreds of answers, and on
@@ -291,7 +291,12 @@ More about each step is in [Quick start](#quick-start). Stuck? The [help](https:
 ## Install
 
 Pre-built downloads land on the
-[Releases page](https://github.com/phantomptr/ps5upload/releases):
+[Releases page](https://github.com/phantomptr/ps5upload/releases).
+
+**Can't reach GitHub well?** The newest version is also on **[SourceForge](https://sourceforge.net/projects/phantomptr/files/PS5Upload/)**: open the folder with the
+highest version number. The files are the same.<br>
+**GitHub 下载慢或打不开？** 最新版本也可以在 **[SourceForge](https://sourceforge.net/projects/phantomptr/files/PS5Upload/)** 下载：打开版本号最大的文件夹即可，文件完全相同。
+
 
 | Platform | File | How to install |
 |---|---|---|
@@ -779,6 +784,7 @@ adapted file by file), **library** (a dependency the build pulls in), **fetched 
 * Desktop client: [Tauri](https://tauri.app/), [React](https://react.dev/), [react-router](https://reactrouter.com/), [Zustand](https://github.com/pmndrs/zustand), [lucide-react](https://lucide.dev/) icons, built with [Vite](https://vitejs.dev/) and [Tailwind CSS](https://tailwindcss.com/)
 * Remote Play instant replay: [Mediabunny](https://mediabunny.dev/) (MPL-2.0, used unmodified from npm) writes the saved clip as MP4
 * Remote Play sound on devices with no Opus decoder (older Safari and WebKit): [opus-decoder](https://github.com/eshaz/wasm-audio-decoders/tree/main/src/opus-decoder) (MIT, used unmodified from npm), [libopus](https://opus-codec.org/) (BSD-3-Clause) compiled to WebAssembly, loaded only where it is needed
+* PS5 screenshots in the phone apps and the browser: [jpegxr](https://github.com/brion/jpegxr) (Brooke Vibber, BSD-3-Clause, used unmodified from npm), Microsoft's jxrlib (BSD) compiled to WebAssembly, loaded only for a preview
 * Remote Play upscaling: [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) (MIT) — **ported**: its EASU and RCAS shaders rewritten as WebGL 2 GLSL in `client/src/lib/rpPicture.ts`
 * Engine: [tokio](https://tokio.rs/), [axum](https://github.com/tokio-rs/axum), [serde](https://serde.rs/), [anyhow](https://github.com/dtolnay/anyhow), [uuid](https://github.com/uuid-rs/uuid), [zip](https://github.com/zip-rs/zip2), and the other crates in the `Cargo.lock` files
 * PS5Upload Play (`apps/play/`): [Opus](https://opus-codec.org/) (Xiph.Org and contributors, BSD-3-Clause) linked into the app; the [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) (Project Nayuki, MIT) in `apps/play/third_party/qrcodegen`; [BearSSL](https://www.bearssl.org/) (Thomas Pornin, MIT) for the hub's TLS; [JetBrains Mono](https://www.jetbrains.com/lp/mono/) and Noto Sans (SIL OFL 1.1) baked into its font pictures; [PS5 AT9 Converter](https://github.com/BlackBearRevived/ps5-at9-converter) (GPL-3.0-or-later) run at build time to encode its music, not shipped

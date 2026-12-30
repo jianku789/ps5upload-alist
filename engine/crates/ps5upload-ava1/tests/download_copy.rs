@@ -160,12 +160,8 @@ async fn host(dir: &Path) -> (Pool, String) {
 
 fn counters() -> Counters {
     Counters {
-        bytes: Arc::default(),
-        files: Arc::default(),
-        files_finalized: Arc::default(),
-        bytes_finalized: Arc::default(),
         total: Some(Arc::default()),
-        changed: Arc::default(),
+        ..Default::default()
     }
 }
 
@@ -748,6 +744,8 @@ struct Fake {
     copies: u32,
     /// Release the job once this many copies have been issued (0 = never).
     release_at: u32,
+    /// The last file has its name: a cancel is answered, and changes nothing (AVA1 1.0.33).
+    too_late_to_cancel: bool,
     /// Hold every `job.status` reply for this long (a console that has wedged).
     hang_status: Duration,
 }
@@ -818,7 +816,7 @@ fn fake_rpc(f: Arc<Mutex<Fake>>) -> RpcHandler {
                 }
             }
             gen::METHOD_JOB_CANCEL => {
-                f.issued = false;
+                f.issued &= f.too_late_to_cancel;
                 RpcReply {
                     status: gen::STATUS_OK,
                     body: vec![],
@@ -1412,7 +1410,10 @@ async fn a_cancel_that_never_reaches_the_console_deletes_nothing() {
         msg.contains("may still be finishing") && msg.contains("nothing was deleted"),
         "{msg}"
     );
-    assert!(msg.contains("source is untouched"), "a move says so: {msg}");
+    assert!(
+        msg.contains("removes the source") && !msg.contains("untouched"),
+        "a move that may have finished says so: {msg}"
+    );
     assert!(
         rec.0.lock().unwrap().is_empty(),
         "no cleanup after an undelivered cancel"
@@ -1538,6 +1539,43 @@ async fn a_confirmed_cancel_cleans_up_only_after_the_console_accepted_this_copy(
         "cancelled"
     );
     assert_eq!(*rec.0.lock().unwrap(), [("/data/b".to_string(), true)]);
+}
+
+/// A move of many files deletes its source at the end, which takes a while: a cancel in that time
+/// is told how the move ended, not that it was cancelled, and nothing is cleaned up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_that_comes_too_late_tells_how_the_copy_ended() {
+    for (op, end_state) in [(7036, 1), (7037, 2)] {
+        let d = temp(&format!("copy-cancel-late-{end_state}"));
+        let fake = Arc::new(Mutex::new(Fake {
+            end_state,
+            too_late_to_cancel: true,
+            ..Default::default()
+        }));
+        let pool = fake_pool(&d, fake.clone()).await;
+        let rec = Arc::new(Recorder::default());
+        let (p, r) = (pool.clone(), rec.clone());
+        let job = tokio::task::spawn_blocking(move || {
+            console_copy_with(&p, &*r, "c", "/data/a", "/data/b", op, true, false)
+        });
+        wait_until("the move is running", || {
+            op_snapshot(op).is_some_and(|s| s.bytes_copied == 1000)
+        })
+        .await;
+        assert!(op_cancel(op));
+        // Longer than the five seconds it used to be asked for.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(!job.is_finished(), "it still runs on the console");
+        fake.lock().unwrap().release = true;
+        match (end_state, within(30, job).await.unwrap()) {
+            (1, r) => r.unwrap(),
+            (_, r) => {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("disk full") && !e.contains("cancel"), "{e}");
+            }
+        }
+        assert!(rec.0.lock().unwrap().is_empty(), "nothing is cleaned up");
+    }
 }
 
 // Test scratch paths removed when the test process exits (engine/test-support/test_tmp.rs).
@@ -2013,4 +2051,35 @@ async fn a_file_written_to_while_it_is_read_is_named() {
         let want: &[&str] = if written { &["save.img"] } else { &[] };
         assert_eq!(changed, want);
     }
+}
+
+/// The console goes in the middle of a download, and what is downloaded is gone when it is back (a
+/// game that is not open yet). The error is the console's plain refusal; that the connection was
+/// lost before it is said beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_says_that_the_connection_was_lost() {
+    let d = temp("dropped");
+    let total = tree(&d.join("share/Game"), 24, |_| 1 << 20);
+    let (mut flaky, pool) = Flaky::start(&d).await;
+    let pool = Arc::new(pool);
+    let (out, c) = (d.join("out"), counters());
+    std::fs::create_dir_all(&out).unwrap();
+    let bytes = c.bytes.clone();
+    let breaks = async {
+        while bytes.load(Ordering::Relaxed) < total / 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!c.dropped.load(Ordering::Relaxed), "not lost yet");
+        flaky.host.abort();
+        flaky.proxy.kill_all();
+        std::fs::remove_dir_all(d.join("share/Game")).unwrap();
+        flaky.restart(&d).await;
+    };
+    let (r, ()) = tokio::join!(
+        kept(&pool, "Game", DownloadKind::Folder, &out, &c, 73),
+        breaks
+    );
+    let e = r.unwrap_err();
+    assert!(c.dropped.load(Ordering::Relaxed), "{e:#}");
+    assert!(!download::failed_here(&e) && !download::connection_lost(&e));
 }

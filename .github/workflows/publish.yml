@@ -407,7 +407,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-registry-
 
       - name: Install sccache
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: sccache@0.21.0
 
@@ -509,7 +509,8 @@ jobs:
           # x64 libclang.dll can't load into an arm64 host process, so on
           # arm64 we rely on the image's preinstalled (arm64) LLVM above.
           if [ -z "$dir" ] && [ "$ARCH" = "x64" ]; then
-            choco install llvm -y --no-progress
+            # The version the image has (it always had one, so this has not run in a release yet).
+            choco install llvm --version=20.1.8 -y --no-progress
             dir="$(find_libclang || true)"
           fi
           if [ -n "$dir" ]; then
@@ -1094,6 +1095,10 @@ jobs:
             if npx tauri android build --apk --split-per-abi --target aarch64 --target armv7; then exit 0; fi
             [ "$try" = 3 ] && break
             echo "::warning::Android build failed (try $try of 3), trying again"
+            # A package without a stored SHA-256 must not cost the release its APK: the next try lets
+            # those through. One with a wrong SHA-256 stops every try. (An older tag has no such script.)
+            checksums="$GITHUB_WORKSPACE/scripts/release/android-gradle-checksums.mjs"
+            if [ -f "$checksums" ]; then node "$checksums" relax || true; fi
             sleep $((try * 20))
           done
           exit 1
@@ -1184,8 +1189,24 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          command -v xcodegen || brew install xcodegen
-          command -v pod || brew install cocoapods
+          # The image has CocoaPods but not XcodeGen, which came from Homebrew at whatever version it
+          # had that day. Its own release instead, by version and SHA-256; Homebrew (which checks what
+          # it installs too) only if that fails, so the iPhone app is still built.
+          xcodegen_pinned() {
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+              https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip &&
+            echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" |
+              shasum -a 256 --check &&
+            unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP" &&
+            test -d "$RUNNER_TEMP/xcodegen/share/xcodegen/SettingPresets" &&
+            "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version &&
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          }
+          if ! command -v xcodegen && ! xcodegen_pinned; then
+            echo "::warning::the pinned XcodeGen could not be used; installing it with Homebrew"
+            brew install xcodegen
+          fi
+          pod --version || echo "::warning::the image has no CocoaPods; tauri ios init installs it"
 
       - name: Install client deps
         working-directory: client
@@ -1693,6 +1714,17 @@ jobs:
           echo "---latest.json---"
           cat release/latest.json
 
+      # latest.json.sig: only with it does the app believe a latest.json that comes from a mirror
+      # (scripts/release/mirror-sourceforge.sh). GitHub's own needs no signature, so a release
+      # without the key, or one that could not be signed, still comes out, with a warning.
+      # Nothing may change latest.json after this step.
+      - name: Sign latest.json for the mirrors
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          node scripts/release/sign-manifest.mjs sign release/latest.json release/latest.json.sig \
+            || { rm -f release/latest.json.sig; echo "::warning::latest.json could not be signed: mirrors can't use this release"; }
+
       # The iOS source for AltStore / SideStore / Feather (#512): read from the .ipa, so it can
       # only describe what it links. `releases/latest/download/altstore.json` then always names
       # the newest promoted release. The last promoted release's file goes in too: it keeps the
@@ -1777,7 +1809,7 @@ jobs:
           cat "$RUNNER_TEMP/channel" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ${{ steps.tag.outputs.tag }}

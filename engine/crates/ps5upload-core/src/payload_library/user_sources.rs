@@ -947,6 +947,9 @@ impl Library {
     /// rate limit or cannot be reached, the other sources on it are not asked in this pass.
     pub fn user_sources(&self, check: bool, force: bool) -> Result<Vec<UserSource>, SourceError> {
         let repos = self.read_repo_file()?.repos;
+        if check {
+            crate::internet::ask_again();
+        }
         let mut host_errors: HashMap<String, SourceError> = HashMap::new();
         let mut out = Vec::with_capacity(repos.len());
         for repo in &repos {
@@ -982,6 +985,7 @@ impl Library {
     /// already added uses its list from the last ten minutes.
     pub fn preview_user_source(&self, url: &str) -> Result<SourcePreview, SourceError> {
         let p = parse_project_url(url)?;
+        crate::internet::ask_again();
         let id = p.id();
         let existing = self
             .read_repo_file()?
@@ -1110,6 +1114,7 @@ impl Library {
                 "Pick the file this source downloads first.",
             ));
         }
+        crate::internet::ask_again();
         let p = ProjectRef::of_repo(&repo);
         let list = match self.source_release_list(&repo, false, None) {
             (Some((list, _)), _) => list,
@@ -1193,19 +1198,13 @@ impl Library {
         // The checksum first: a file that lists it but can't be read fails before the download.
         let expected = match checksum_asset(release, &asset.name) {
             Some((sums, own)) => {
-                let text = self.read_checksum_file(entry, &sums.browser_download_url)?;
+                let text = self.read_checksum_file(entry, sums)?;
                 expected_sha256(&text, &asset.name, own)
             }
             None => None,
         };
 
-        let resp = fetch(
-            self.http.as_ref(),
-            entry,
-            &asset.browser_download_url,
-            None,
-            FetchKind::Download,
-        )?;
+        let resp = self.fetch_asset(entry, asset, FetchKind::Download)?;
         if resp.status == 403 {
             // Some hosts put a browser check (JavaScript and cookies) in front of release
             // files: a program is refused while a person in a browser gets the file (#1112).
@@ -1349,14 +1348,44 @@ impl Library {
         })
     }
 
-    fn read_checksum_file(&self, entry: &ResolvedEntry, url: &str) -> Result<String, SourceError> {
+    /// A release's file. Where github.com gives no answer (in many networks in China, while
+    /// api.github.com does), GitHub hands out the same file by its number from there.
+    fn fetch_asset(
+        &self,
+        entry: &ResolvedEntry,
+        file: &GithubAsset,
+        kind: FetchKind,
+    ) -> Result<super::http::HttpResponse, SourceError> {
+        let http = self.http.as_ref();
+        let usual = fetch(http, entry, &file.browser_download_url, None, kind);
+        let silent = matches!(&usual, Err(e) if e.code == "fetch_failed");
+        if !silent || entry.repo_host != "github.com" || file.id == 0 {
+            return Ok(usual?);
+        }
+        let other = format!(
+            "https://api.github.com/repos/{}/{}/releases/assets/{}",
+            entry.repo_owner, entry.repo_name, file.id
+        );
+        match fetch(http, entry, &other, Some("application/octet-stream"), kind) {
+            Ok(r) if (200..300).contains(&r.status) => Ok(r),
+            // What is wrong with the usual address says more.
+            _ => Ok(usual?),
+        }
+    }
+
+    fn read_checksum_file(
+        &self,
+        entry: &ResolvedEntry,
+        file: &GithubAsset,
+    ) -> Result<String, SourceError> {
         let unreadable = |why: String| {
             SourceError::new(
                 "checksum_unreadable",
                 format!("The release's checksum file couldn't be read ({why})."),
             )
         };
-        let resp = fetch(self.http.as_ref(), entry, url, None, FetchKind::Metadata)
+        let resp = self
+            .fetch_asset(entry, file, FetchKind::Metadata)
             .map_err(|e| unreadable(e.message))?;
         if !(200..300).contains(&resp.status) {
             return Err(unreadable(format!("HTTP {}", resp.status)));

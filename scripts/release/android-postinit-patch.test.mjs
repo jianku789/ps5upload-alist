@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
+import { NATIVE_COMPRESSED } from "./android-gradle-checksums.mjs";
 
 // The patch is a bash script run by the Android build on Linux; on Windows, CI's `bash` is not
 // one that runs it, so these tests are skipped there, like the other repo script tests that need
@@ -34,8 +35,21 @@ const MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <provider
+          android:name="androidx.core.content.FileProvider"
+          android:authorities="\${applicationId}.fileprovider"
+          android:exported="false"
+          android:grantUriPermissions="true">
+        </provider>
     </application>
 </manifest>
+`;
+
+const FILE_PATHS = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <external-path name="my_images" path="." />
+  <cache-path name="my_cache_images" path="." />
+</paths>
 `;
 
 const ACTIVITY = `package com.phantomptr.ps5upload
@@ -63,7 +77,9 @@ function project() {
   const main = join(root, "client/src-tauri/gen/android/app/src/main");
   const pkg = join(main, "java/com/phantomptr/ps5upload");
   mkdirSync(pkg, { recursive: true });
+  mkdirSync(join(main, "res/xml"), { recursive: true });
   writeFileSync(join(main, "AndroidManifest.xml"), MANIFEST);
+  writeFileSync(join(main, "res/xml/file_paths.xml"), FILE_PATHS);
   writeFileSync(join(pkg, "MainActivity.kt"), ACTIVITY);
   return [root, join(pkg, "MainActivity.kt"), () => rmSync(root, { recursive: true, force: true })];
 }
@@ -76,6 +92,36 @@ function patch(root) {
 }
 
 const count = (s, needle) => s.split(needle).length - 1;
+
+test("stops when the FileProvider that Captures shares through is not there", () => {
+  const [root, , cleanup] = project();
+  try {
+    writeFileSync(
+      join(root, "client/src-tauri/gen/android/app/src/main/res/xml/file_paths.xml"),
+      FILE_PATHS.replace("my_cache_images", "other"),
+    );
+    assert.throws(() => patch(root), /FileProvider/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a project the Gradle checksums can't be used for is still built, with a warning", () => {
+  const [root, , cleanup] = project();
+  try {
+    // No Gradle files at all in the stand-in, so the script fails.
+    cpSync(join(here, "android-gradle-checksums.mjs"), join(root, "scripts/release/android-gradle-checksums.mjs"));
+    const out = execFileSync("bash", ["scripts/release/android-postinit-patch.sh"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+    assert.match(out, /::warning::Gradle's packages are not checked by SHA-256/);
+    assert.match(out, /android post-init patches applied/);
+  } finally {
+    cleanup();
+  }
+});
 
 test("a PlayStation controller's touchpad goes to the page as the touchpad (#1095)", () => {
   const [root, activity, done] = project();
@@ -159,6 +205,19 @@ test("patching twice changes nothing, and an older patch starts again from the t
     );
     patch(root);
     assert.equal(readFileSync(activity, "utf8"), once);
+  } finally {
+    done();
+  }
+});
+
+test("the native code is compressed in the APK, by the very lines the checksums know, once", () => {
+  const [root, , done] = project();
+  try {
+    const file = join(root, "client/src-tauri/gen/android/app/build.gradle.kts");
+    writeFileSync(file, "android {\n}\n");
+    patch(root);
+    patch(root);
+    assert.equal(readFileSync(file, "utf8"), `android {\n}\n${NATIVE_COMPRESSED}`);
   } finally {
     done();
   }
