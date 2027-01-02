@@ -9,7 +9,7 @@
 
 import { isPasscode } from "./passcode";
 import { friendsRecentlyConfirmed } from "./friendsGuard";
-import { DEFAULT_PICTURE, PADDED_STRIDE_ALIGN, PicturePass, PlaneReader, chromaBlank, paddingChangesStride, cropRect, isPlaneFormat, needsPass, sharpens, upscaleSize, upscales, type PictureTools } from "./rpPicture";
+import { DEFAULT_PICTURE, PADDED_STRIDE_ALIGN, PicturePass, PlaneReader, chromaBlank, paddingChangesStride, cropRect, debands, eased, isPlaneFormat, needsPass, sharpens, upscaleSize, upscales, workOf, type PictureTools } from "./rpPicture";
 import { isLinuxDesktop } from "./platform";
 import { gstDecoderFor, gstHardwareFor, linuxCompositingOff, linuxVideoProbe } from "./linuxGraphics";
 import { decoderStarting, linuxSoftwareVideo, noteHardwarePicture, withDecoderStart, type DecoderStart } from "./videoDecoderGuard";
@@ -21,6 +21,8 @@ import { getEngineUrl } from "../state/engine";
 import { log } from "../state/logs";
 import { hevcCodecString, spsVisibleRect, visibleFix, type VisibleRect } from "./rpSps";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
+import { Pace, paceKey, rememberedWork, rememberWork, tooLong, type Work } from "./rpPace";
+import type { Network } from "./rpNetwork";
 import { ClockSync, inputEstimate, LatencyStages, percentile, stagesLogText, type StageSummary } from "./rpLatency";
 import { decoderVerdict, FED_RECENT_MS, MAX_REBUILDS } from "./rpDecoderWatch";
 import type { RpKeyboardMsg, RpKeyboardSend } from "./rpKeyboard";
@@ -660,16 +662,20 @@ export function rumblePads(pads: ReadonlyArray<Gamepad | null>): { pads: number;
 export { avcCodecString, isKeyframe, supportedHevc } from "./rpCodec";
 import { avcCodecString, isKeyframe, noPictureStep, supportedHevc } from "./rpCodec";
 import { avcDescription, lengthPrefixed } from "./fmp4";
-import { AndroidVideoDecoder, FORCE_KEY, PictureWindow, androidDecodesAvc, deviceChunk } from "./androidVideo";
+import { AndroidVideoDecoder, FORCE_KEY, PictureWindow, androidDecodesAvc, deviceChunk, type DeviceReport } from "./androidVideo";
+import { AS_IT_CAME, DeviceVideoMeter, deviceHasShots, deviceHasTools, devicePlan, deviceShot, deviceVideoLine, sendPlan, type DevicePlan } from "./androidVideoTools";
 import { PressLatch } from "./psButton";
 import { HOST_MSE_EDGE, MsePlayer, MseSound, mseJumpsText, mseOpusSupported } from "../pad/watchPlayer";
 import {
   beginRpClientSession,
+  padFeedbackCounts,
+  padFeedbackLine,
   seenWebcodecsPath,
   videoConfigFacts,
   webcodecsPath,
   type RpClientSessionHandle,
   type RpDecoderEvent,
+  type RpPadFeedback,
 } from "./rpClientSessions";
 
 function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
@@ -958,6 +964,10 @@ export interface StreamStats {
   codec: string;
   /** The stream is the console's HDR one. */
   hdr?: boolean;
+  /** Upscaling, while it is asked for: what draws it now ("off": this device had no time for it,
+   *  null: the picture is shown no larger than it comes), the ms until the graphics chip has a
+   *  picture done (null until measured), and the size it is drawn at. */
+  upscale?: { how: "smart" | "fsr" | "off" | null; ms: number | null; w: number; h: number } | null;
   lossPct: number;
   rebuilt: number;
   lost: number;
@@ -1075,6 +1085,9 @@ export interface StreamError {
    *  `picked`: it came to the front right at the end (someone picked it at the PS5); `in_front`:
    *  it already was, so that is only the likely cause (#1041). */
   sameUser?: SameUserEnd;
+  /** With `sameUser`: that user was in front when the stream began too, as on every PS5 with one
+   *  user. `in_front` then says nothing about why it ended. */
+  frontFromStart?: boolean;
 }
 
 /** How the engine explained a takeover by the stream's own PS5 user (#1041). */
@@ -1138,7 +1151,7 @@ export interface StreamOptions {
    *  engine's default for the resolution. */
   bitrateKbps?: number;
   /** The picture tools' GPU pass turned itself off (no WebGL, or the device lags). */
-  onPictureOff?: (why: "failed" | "slow" | "linux") => void;
+  onPictureOff?: (why: "failed" | "slow" | "linux" | "lighter" | "device") => void;
   /** HDR was asked for and did not work here (`started`: the session is in HDR, shown as SDR). */
   onHdrOff?: (why: string, started: boolean) => void;
   /** This device showed no picture from the console's HEVC, so the session ended: the next start
@@ -1201,6 +1214,9 @@ const LATENCY_LOG_MS = 60_000;
  *  keyframe rather than show old pictures. */
 const VIDEO_BACKLOG = 4;
 const VIDEO_BACKLOG_LOW_LATENCY = 2;
+/** The Android device goes on drawing with its (empty) picture tools this long after the last one
+ *  went off, before its decoder starts again without them. */
+const DEVICE_TOOLS_OFF_MS = 1500;
 
 /** Decides when a decoder's waiting frames mean it cannot keep up (#996).
  *
@@ -1268,6 +1284,14 @@ export class BacklogGate {
  *  longer: the decoder's queue grew until the page skipped to a keyframe (a freeze). Only the
  *  last frame drawn before the browser paints is ever seen, so the older ones are closed
  *  undrawn. */
+/** What Pace's numbers stand for, in the log. */
+const WORK_NAMES = ["off", "FSR 1", "the lighter network", "the network"] as const;
+/** Black pictures drawn to time the graphics chip: for each amount of work at least so many,
+ *  for so long, and at most in all. */
+const TRY_EACH = 16;
+const TRY_MS = 600;
+const TRIALS = 1000;
+
 export class NewestFrame<F extends { close(): void }> {
   /** Frames a newer one replaced before they were drawn. */
   superseded = 0;
@@ -1406,6 +1430,13 @@ export class RemotePlayStream {
   /** The Android device decodes and shows the picture itself, behind the page (lib/androidVideo):
    *  its WebView has no H.264. The canvas then only holds the picture's place. */
   private device: PictureWindow | null = null;
+  /** With it: what the app does with the picture in the page's place (lib/androidVideoTools.ts). */
+  private deviceVideo: DeviceVideoMeter | null = null;
+  /** The tools went off: the decoder gets the surface back in a moment. */
+  private deviceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The app is making its picture tools ready: no frame is handed over until it has. */
+  private deviceBuilds = false;
+  private shooting: Promise<Blob | null> | null = null;
   /** The decoder is being made (videoDecoderGuard): ended by its first picture or the stream's end. */
   private decoderStart: DecoderStart | null = null;
   private header: Uint8Array | null = null;
@@ -1425,6 +1456,10 @@ export class RemotePlayStream {
     rumble_none: number;
     rumble_pads?: number;
     rumble_actuators?: number;
+    /** Rumble levels made of haptics frames (`vibrate`), by where they went; absent: none. */
+    haptics_rumble_hid?: number;
+    haptics_rumble_browser?: number;
+    haptics_rumble_none?: number;
     /** Light-bar colours from the console, those handed to the app's writer (changes only), and
      *  the last colour (#rrggbb). */
     light_received: number;
@@ -1703,9 +1738,14 @@ export class RemotePlayStream {
     // The canvas gets its context at the first frame (drawFrame), or at the start for HDR.
   }
 
-  /** The Android device draws the picture itself, behind the page: no screenshots, clips or filters. */
+  /** The Android device draws the picture itself, behind the page: the page has no picture to record
+   *  or to enlarge. */
   get byDevice(): boolean {
     return !!this.device;
+  }
+  /** A screenshot can be taken of the picture: by the page, or by the app that draws it. */
+  get canShoot(): boolean {
+    return !this.device || deviceHasShots();
   }
   /** The picture's shape (width / height) as it is shown: 16:9 until a frame says otherwise. */
   get pictureShape(): number {
@@ -1743,7 +1783,7 @@ export class RemotePlayStream {
   private glLostTimer = 0;
   /** The picture tools stopped for good this session ("failed": no WebGL; "slow": the device
    *  lags). The picture is then drawn plain. */
-  private passOff: "failed" | "slow" | "linux" | null = null;
+  private passOff: "failed" | "slow" | "linux" | "device" | null = null;
   private slowFrames = 0;
   /** The Linux app's frames go to WebGL as their YUV planes (rpPicture.ts PlaneReader): handed
    *  over as frames, WebKitGTK converts each NV12 frame to RGB on the CPU in texImage2D (12 ms of
@@ -1784,7 +1824,10 @@ export class RemotePlayStream {
     const ro = new ResizeObserver((entries) => {
       const r = entries[entries.length - 1].contentRect;
       // A minimized window's 0x0 is not the picture's size (the next real size replaces it).
-      if (r.width > 0 && r.height > 0) this.boxCss = { w: r.width, h: r.height };
+      if (r.width <= 0 || r.height <= 0) return;
+      this.boxCss = { w: r.width, h: r.height };
+      // More or fewer points to draw from now on.
+      this.pace?.forget();
     });
     ro.observe(this.cv);
     this.boxWatch = ro;
@@ -1798,19 +1841,328 @@ export class RemotePlayStream {
     return { w: Math.round(b.w * r), h: Math.round(b.h * r) };
   }
 
+  /** How much of the upscaling this device has time for (rpPace.ts); null while there is none. */
+  private pace: Pace | null = null;
+  /** The newest frame that came while the graphics chip still worked on the last one. An older one
+   *  is dropped: a late picture is never shown after a newer one came. */
+  private waiting: VideoFrame | null = null;
+  /** Frames dropped that way, for the log. */
+  private chipDrops = 0;
+  /** Steps down that were said already, each once a session. */
+  private easedSaid = new Set<Work>();
+
+  /** The tools as this device draws them now. */
+  private toolsNow(): PictureTools {
+    if (this.passOff) return DEFAULT_PICTURE;
+    return this.pace ? eased(this.tools, this.pace.work) : this.tools;
+  }
+
+  /** What the upscaling is doing (StreamStats.upscale). */
+  private upscaled: "smart" | "fsr" | "off" | null = null;
+
+  /** Bring Smart's network to the graphics pass (fetched the first time; FSR 1 draws until it is
+   *  there and its shaders are built). */
+  private useNetwork(pass: PicturePass): void {
+    if (!this.pace || this.pace.work < 2 || this.tools.enhance !== "smart") return pass.setNetwork(null);
+    if (this.networks) return pass.setNetwork(this.networks[this.pace.work === 3 ? 0 : 1]);
+    void pass.canFloat;
+    if (this.networkAsked) return;
+    this.networkAsked = true;
+    void import("./rpNetwork")
+      .then((m) => m.smartNetworks())
+      .then(
+        (n) => (this.networks = n),
+        (e) => {
+          log.warn("remote-play", `picture: the upscaling network could not be loaded (${String(e)}): FSR 1 instead`);
+        },
+      );
+  }
+  private networks: [Network, Network] | null = null;
+  private networkAsked = false;
+
+  /** Hold `frame` back while the graphics chip is busy with the last one? Only with upscaling on:
+   *  the plain picture never waits. */
+  private chipBusy(pass: PicturePass, frame: VideoFrame): boolean {
+    this.waiting?.close();
+    const had = this.waiting !== null;
+    this.waiting = null;
+    if (had) {
+      this.chipDrops++;
+      // (While the network's shaders are built, the driver is busy with them.)
+      if (pass.netState !== "building" && this.pace?.gaveUp()) this.easeOff();
+    }
+    if (!this.pace?.work || !pass.busy) return false;
+    this.waiting = frame;
+    return true;
+  }
+
+  /** After a picture drawn with upscaling: when the chip is done with it, tell the pace, and draw
+   *  the frame that waited. */
+  private watchChip(pass: PicturePass, from: number): void {
+    const pace = this.pace;
+    if (!pace?.work) return;
+    if (pass.netState === "failed" && pace.work >= 2 && this.tools.enhance === "smart") {
+      log.warn("remote-play", `picture: an upscaling network does not run here (${pass.netError}): the next lighter way instead`);
+      this.diag?.fallback(`upscaling network failed (${pass.netError})`);
+      pace.down();
+      this.easeOff();
+    }
+    const { work } = pace;
+    // While the network's shaders are built, FSR 1 draws: that says nothing about the network.
+    const counts = work < 2 || pass.drewNet;
+    pass.watch(from, (ms) => {
+      if (this.pace === pace && ms !== null && counts) {
+        if (this.cv.ownerDocument?.visibilityState === "hidden") pace.forget();
+        else if (pace.took(ms, work)) this.easeOff();
+      }
+      const next = this.waiting;
+      this.waiting = null;
+      if (next) this.drawFrame(next);
+    });
+  }
+
+  /** What the work is remembered under (paceKey), once the sizes are known. */
+  private paceFor = "";
+
+  /** Whether the work for this device is known or was tried. */
+  private settled = false;
+
+  /** The most points the picture can get here: the whole screen. What is timed holds for a window. */
+  private screenSize(w: number, h: number): { w: number; h: number } | null {
+    const win = this.cv.ownerDocument?.defaultView;
+    if (!win?.screen) return null;
+    const r = win.devicePixelRatio || 1;
+    const k = Math.min((win.screen.width * r) / w, (win.screen.height * r) / h);
+    return upscaleSize({ w, h }, { w: w * k, h: h * k });
+  }
+
+  /** The sizes are known: go on with what this device had time for the last time. Not known: it is
+   *  tried (`warmUp`), or found while playing. */
+  private place(pass: PicturePass, from: { w: number; h: number }, to: { w: number; h: number }): void {
+    const { pace } = this;
+    if (!pace) return;
+    const key = paceKey((this.chip ||= pass.chip), from, to, Math.round(1000 / pace.every));
+    if (key === this.paceFor) return;
+    const first = this.paceFor === "";
+    this.paceFor = key;
+    // No graphics chip at all (the processor draws): not by itself, and not worth a trial.
+    const known = rememberedWork(key) ?? (this.tools.auto && /swiftshader|llvmpipe|softpipe|basic render|software/i.test(this.chip) ? 0 : null);
+    if (known === null) return;
+    this.settled = true;
+    // Another screen while playing: less if it has to be, never up again.
+    if (first || known < pace.work) pace.start(known);
+  }
+  private chip = "";
+
+  /** Before a picture of the stream is drawn. */
+  private placeFor(pass: PicturePass, w: number, h: number): void {
+    const { pace } = this;
+    if (!pace || this.passOff) return;
+    const to = this.screenSize(w, cropRect(w, h, this.tools.crop219).h);
+    if (!to) return;
+    this.place(pass, { w, h }, to);
+    if (this.settled) return;
+    this.settled = true;
+    // The trial was not finished: what nobody chose waits for the next stream.
+    if (this.tools.auto) pace.start(0);
+  }
+
+  /** What the chip took for each picture of the trial, for the work that is tried now. */
+  private tried: number[] = [];
+  private triedFor: Work | null = null;
+  private triedAt = 0;
+  private trials = 0;
+  private warmed = false;
+
+  /** While the session starts: build the graphics pass's shaders, and where this device is not known
+   *  yet, time the chip with black pictures of the stream's size, from the most work down, until one
+   *  takes little enough. A PS5 needs seconds to start a stream; this less than one. */
+  private warmUp(): void {
+    const { pace } = this;
+    if (!pace || this.passOff || this.noGl || !this.ws || typeof VideoDecoder === "undefined" || this.codecChoice === "h265_hdr" || this.device || this.mse) return;
+    const from = { w: this.o.width, h: this.o.height };
+    const to = this.screenSize(from.w, cropRect(from.w, from.h, this.tools.crop219).h);
+    if (!to) {
+      this.warmed = true;
+      return;
+    }
+    const d = this.drawer ?? this.pickDrawer();
+    if (d.kind !== "gl" || d.pass.lost || d.pass.busy) return;
+    this.place(d.pass, from, to);
+    if (pace.work >= 2 && this.tools.enhance === "smart") {
+      this.useNetwork(d.pass);
+      if (!this.networks) return;
+    }
+    try {
+      if (this.triedFor !== pace.work) {
+        if (!d.pass.warm(eased(this.tools, pace.work)) && d.pass.netState !== "failed") return;
+        this.triedFor = pace.work;
+        this.tried = [];
+        this.triedAt = performance.now();
+        if (d.pass.netState === "failed" && pace.work >= 2) return void pace.down();
+      }
+      if (this.settled || this.trials >= TRIALS || pace.work === 0) {
+        this.warmed = true;
+        return;
+      }
+      const at = performance.now();
+      const work = pace.work;
+      d.pass.begin();
+      // Drawn at the stream's size from a small picture: handing a large one over is not the tools' work.
+      d.pass.render(new ImageData(64, 36), from.w, from.h, eased(this.tools, work), to);
+      d.pass.watch(at, (ms) => this.tryNext(pace, work, ms));
+    } catch (e) {
+      this.warmed = true;
+      log.warn("remote-play", `picture: the tools could not be tried (${String(e)})`);
+    }
+  }
+
+  private tryNext(pace: Pace, work: Work, ms: number | null): void {
+    // The stream is here: what was not finished is found while playing.
+    if (this.pace !== pace || pace.work !== work || this.decoded || this.warmed) return;
+    this.trials++;
+    if (ms !== null) this.tried.push(ms);
+    // One after the other, for a while: a chip with little to do sleeps, needs a quarter of a second to
+    // wake up, and looks three times as slow until then. (Ten pictures at five times the limit are no
+    // sleepy chip, nor is one in all that time.)
+    const since = performance.now() - this.triedAt;
+    const long = since >= TRY_MS;
+    if (!this.tried.length && since >= TRY_MS * 5) {
+      // The page was held up all the time, nothing could be timed: no result.
+      this.warmed = true;
+      return;
+    }
+    const hopeless = this.tried.length > 0 && (long || this.tried.length >= 10) && Math.min(...this.tried) > pace.every * 2;
+    if (!hopeless && (this.tried.length < TRY_EACH || !long)) return this.trials < TRIALS ? this.warmUp() : undefined;
+    // For the same reason not the middle one but a quick one. Too hopeful is put right while playing.
+    const middle = [...this.tried].sort((a, b) => a - b)[this.tried.length >> 3];
+    const what = `${WORK_NAMES[work]} takes ${middle.toFixed(1)} ms`;
+    // Chosen by the person, FSR 1 stays as long as it keeps up; by itself it must be as quick as a network.
+    if (tooLong(middle, this.tools.auto ? 2 : work, pace.every)) {
+      pace.down();
+      log.info("remote-play", `picture: ${what} here: too long, ${WORK_NAMES[pace.work]} next`);
+      if (pace.work) return;
+    } else log.info("remote-play", `picture: ${what} here`);
+    this.settled = true;
+    rememberWork(this.paceFor, pace.work);
+  }
+
+  /** The work went down: keep it for the next time, and say so once, quietly. */
+  private easeOff(): void {
+    const work = this.pace?.work ?? 0;
+    log.info("remote-play", `picture: upscaling is now ${WORK_NAMES[work]} (${this.pace?.middle?.toFixed(1) ?? "?"} ms a picture before)`);
+    if (this.paceFor) rememberWork(this.paceFor, work);
+    this.diag?.fallback(`upscaling eased to ${WORK_NAMES[work]}`);
+    // The lighter network looks much the same: nothing to say.
+    if (work === 2 || this.easedSaid.has(work)) return;
+    this.easedSaid.add(work);
+    this.o.onPictureOff?.(work === 1 ? "lighter" : "slow");
+  }
+
   /** Set the picture tools; they apply from the next frame. */
   setPicture(p: PictureTools): void {
     this.tools = p;
+    // The same upscaling with another colour: what is known about this device stays.
+    const work = workOf(p);
+    if (work !== (this.pace?.most ?? 0)) {
+      this.pace = work ? new Pace(work, 1000 / (this.o.fps ?? 60)) : null;
+      this.paceFor = "";
+      this.settled = false;
+      this.triedFor = null;
+      this.trials = 0;
+      this.warmed = false;
+    }
     this.cv.style.imageRendering = p.pixelated ? "pixelated" : "";
     this.watchBox(upscales(p));
+    this.toDevice();
+  }
+
+  /** What the app draws the device's picture with; null: its decoder draws by itself. */
+  private devicePlan(): DevicePlan | null {
+    return this.passOff || !deviceHasTools() ? null : devicePlan(this.tools, this.compareAt);
+  }
+
+  /** The tools changed while the device draws the picture: the app is told. Where that takes the
+   *  other way onto the screen, its decoder starts again, with a new key frame. */
+  private toDevice(now = false): void {
+    clearTimeout(this.deviceTimer);
+    const meter = this.deviceVideo;
+    // Not decoding at the moment: the next start asks again.
+    if (!this.device || !meter || this.video?.state !== "configured") return;
+    const plan = this.devicePlan();
+    if (!plan && meter.path === "direct") return;
+    if (!plan && !now) {
+      // A slider on its way past the middle is no tool for a moment: that is not worth a start.
+      this.deviceTimer = setTimeout(() => this.toDevice(true), DEVICE_TOOLS_OFF_MS);
+      sendPlan(AS_IT_CAME);
+      return;
+    }
+    if (plan && meter.path === "shaders") return sendPlan(plan);
+    log.info("remote-play", `picture: the Android device draws it ${plan ? "with the picture tools" : "straight from the decoder"} now`);
+    this.startVideoAgain();
+  }
+
+  /** What the app's decoder says beside its pictures. */
+  private fromDevice(r: DeviceReport): void {
+    const meter = this.deviceVideo;
+    if (!meter) return;
+    if (r.b) {
+      // Its shaders are being built: that is no decoder that gives no pictures (the app has its own
+      // limit for it), and what comes meanwhile would only be old when it can be shown.
+      this.deviceBuilds = true;
+      this.waitingSince = performance.now();
+    } else if (this.deviceBuilds && r.s === "ok") {
+      this.deviceBuilds = false;
+      this.sawKey = false;
+      this.ws?.send(JSON.stringify({ keyframe: true }));
+    }
+    if (r.g && meter.add(r.g)) {
+      this.deviceToolsOff("slow", `${meter.lately} ms a picture, more than the ${meter.budget} ms there are`);
+    } else if (r.s === "error" && r.f) this.deviceToolsOff("device", r.e || "no reason given");
+  }
+
+  /** The device's tools do not work, or not fast enough: its decoder draws by itself again. */
+  private deviceToolsOff(why: "slow" | "device", reason: string): void {
+    if (this.passOff || !this.deviceVideo) return;
+    log.warn("remote-play", `picture: the tools are off, the Android device's decoder draws by itself again (${reason})`);
+    this.diag?.fallback(`picture tools off on the Android device's picture: ${reason}`);
+    this.deviceVideo.off = reason;
+    this.picturePassOff(why);
+    this.startVideoAgain();
+  }
+
+  /** A new decoder, and a key frame for it. */
+  private startVideoAgain(): void {
+    const old = this.video;
+    this.video = null;
+    try {
+      old?.close();
+    } catch {
+      // Already closed.
+    }
+    this.sawKey = false;
+    this.queued = [];
+    this.waitingSince = 0;
+    if (this.header) this.openVideo();
+    this.ws?.send(JSON.stringify({ keyframe: true }));
+  }
+
+  /** Compare: left of this part of the picture's width (0-1) it is drawn as it came. Never saved. */
+  private compareAt: number | null = null;
+
+  /** Show the picture as it came beside the one with the tools (null: not any more). A picture that
+   *  stands still changes with the next frame: the PS5 sends them all the time. */
+  setCompare(at: number | null): void {
+    this.compareAt = at === null ? null : Math.min(1, Math.max(0, at));
+    this.toDevice();
   }
 
   /** Why the picture tools are off this session, or null. */
-  get pictureOff(): "failed" | "slow" | "linux" | null {
+  get pictureOff(): "failed" | "slow" | "linux" | "device" | null {
     return this.passOff;
   }
 
-  private picturePassOff(why: "failed" | "slow" | "linux"): void {
+  private picturePassOff(why: "failed" | "slow" | "linux" | "device"): void {
     if (this.passOff) return;
     this.passOff = why;
     this.o.onPictureOff?.(why);
@@ -1818,7 +2170,7 @@ export class RemotePlayStream {
 
   /** The drawer for the next frame, made on first use. */
   private pickDrawer(): NonNullable<RemotePlayStream["drawer"]> {
-    if (linuxApp() && sharpens(this.tools)) this.picturePassOff("linux");
+    if (linuxApp() && (sharpens(this.tools) || debands(this.tools))) this.picturePassOff("linux");
     if (this.hdr && !this.hdr.lost && this.hdr.canvas === this.cv) {
       this.diag?.set({ draw_path: "hdr" });
       return (this.drawer = { kind: "hdr", hdr: this.hdr });
@@ -2101,6 +2453,8 @@ export class RemotePlayStream {
     if (this.pictureOn) this.openSound();
     const pref = this.o.codec ?? "auto";
     this.diag = beginRpClientSession(pref);
+    // A report made while the session runs has its controller effects so far.
+    this.diag.live(() => ({ pad_feedback: this.padFeedback(), ...(this.deviceVideo ? { device_video: this.deviceVideo.facts() } : {}) }));
     const [hevc, hdr] = await Promise.all([
       pref === "h264" ? Promise.resolve(false) : chooseCodec(width, height).then((c) => c === "h265"),
       pref === "hdr" ? hdrSupport(width, height) : Promise.resolve(null),
@@ -2140,6 +2494,8 @@ export class RemotePlayStream {
       log.info("remote-play", `the picture is decoded by the Android device itself (${forced ? "asked for" : "its WebView has no H.264"})`);
       this.diag?.fallback("Android's own decoder: the WebView has no H.264");
       this.annexB = true;
+      this.diag?.set({ draw_path: "device" });
+      this.deviceVideo = new DeviceVideoMeter(this.o.fps ?? 60);
       this.device = new PictureWindow(() => this.cv, () => this.shape);
       this.device.start();
     } else if (codec === "h264" && !(await canDecodeAvc(width, height))) {
@@ -2187,6 +2543,7 @@ export class RemotePlayStream {
         audioMs: this.audioMs,
         underruns: this.underruns,
         audio: this.currentAudioHealth(),
+        upscale: this.pace && { how: this.upscaled, ms: this.pace.middle, w: this.cv.width, h: this.cv.height },
         rttMs: this.rttMs,
         consoleRttMs: this.consoleRttMs,
         ps5Mbps: this.ps5Mbps,
@@ -2637,6 +2994,7 @@ export class RemotePlayStream {
     // The pad first: a frame's draw (the Linux app's, NewestFrame) can take a while.
     this.sendPad();
     this.drawNewest();
+    if (!this.warmed && !this.decoded) this.warmUp();
     if (this.outputPending) {
       // The browser shows what was drawn at this frame. A page that was hidden has no frames: a
       // wait that long is not drawing time.
@@ -2698,6 +3056,9 @@ export class RemotePlayStream {
     this.gaveUp = false;
     this.planesNext?.close();
     this.planesNext = null;
+    this.waiting?.close();
+    this.waiting = null;
+    this.pace?.forget();
     window.clearTimeout(this.newestTimer);
     this.newest.drop();
     this.audioPipe?.reset();
@@ -2718,6 +3079,8 @@ export class RemotePlayStream {
       `${pageLogText({ received: this.received, decoded: this.decoded, behindSkips: this.behindSkips, behindFrames: this.behindFrames, behindAvoided: this.backlog.avoided, frameFormat: this.frameFormat, stalls: this.stalls })}; ` +
       `PS5 report ${this.quality ? JSON.stringify(this.quality) : "none yet"}; ` +
       drawLogText(this.drawCost.summary(), this.drawOnTick ? this.newest.superseded : null) +
+      (this.deviceVideo ? `; the Android device's picture: ${deviceVideoLine(this.deviceVideo.facts())}` : "") +
+      (this.pace ? `; upscaling ${this.upscaled ?? "not needed"}, ${this.pace.middle?.toFixed(1) ?? "?"} ms a picture until the graphics chip is done, ${this.chipDrops} dropped for a newer one` : "") +
       this.mseLogText()
     );
   }
@@ -2737,8 +3100,9 @@ export class RemotePlayStream {
   /** The picture as it is now, a PNG at the stream's own size (null before the first frame). */
   snapshot(): Promise<Blob | null> {
     const c = this.cv;
-    // The device shows the picture: the page has none to save.
-    if (!this.decoded || !this.pictureOn || this.device) return Promise.resolve(null);
+    if (!this.decoded || !this.pictureOn) return Promise.resolve(null);
+    // The device shows the picture: the page has none to save, the app takes it.
+    if (this.device) return (this.shooting ??= this.shootDevice());
     if (this.mse) {
       // The media player shows the picture and the canvas is never drawn: the shot comes from
       // its <video>. (The canvas gave a blank image, saved as if it had worked.)
@@ -2757,6 +3121,24 @@ export class RemotePlayStream {
       return new Promise((resolve) => shot.toBlob((b) => resolve(b), "image/png"));
     }
     return new Promise((resolve) => c.toBlob((b) => resolve(b), "image/png"));
+  }
+
+  private async shootDevice(): Promise<Blob | null> {
+    const shots = this.deviceVideo?.shots;
+    try {
+      const fresh = this.deviceVideo?.fresh;
+      let shot = await deviceShot();
+      if (!shot && fresh) {
+        // The decoder had just started and had nothing to show yet.
+        await new Promise((r) => setTimeout(r, 500));
+        if (!this.ended) shot = await deviceShot();
+      }
+      if (shots) shots[shot ? "taken" : "failed"]++;
+      if (!shot) log.warn("remote-play", "a screenshot of the Android device's picture did not work");
+      return shot;
+    } finally {
+      this.shooting = null;
+    }
   }
 
   /** The picture and the game's sound as one MediaStream, for a recording. The sound is tapped
@@ -2873,12 +3255,14 @@ export class RemotePlayStream {
    *  a DualSense's haptics where they cannot be played (lib/dualSense.ts). */
   vibrate(strong: number, weak: number): void {
     if (!this.pictureOn || (this.o.rumble && !this.o.rumble())) return;
-    this.rumbleOut(strong, weak, false);
+    this.rumbleOut(strong, weak, "haptics");
   }
 
-  /** One rumble level to the pads (sendRumble). `counted`: the console's own rumble, counted in
-   *  the session's record as played only where it really went to a pad. */
-  private rumbleOut(strong: number, weak: number, counted: boolean): void {
+  /** One rumble level to the pads (sendRumble). `counted`: the console's own rumble ("rumble",
+   *  counted in the session's record as played only where it really went to a pad), a level made
+   *  of haptics frames ("haptics", counted by where it went), or one this page plays again or
+   *  stops (null). */
+  private rumbleOut(strong: number, weak: number, counted: "rumble" | "haptics" | null): void {
     this.rumbling = strong > 0 || weak > 0;
     // A level holds until the console changes it, as on a controller on the PS5 itself; the
     // browser plays one for a second (playRumble), so a steady one is played again before that.
@@ -2887,19 +3271,21 @@ export class RemotePlayStream {
     if (this.rumbling) {
       this.rumbleHold = setTimeout(() => {
         this.rumbleHold = null;
-        if (this.rumbling && this.pictureOn) this.rumbleOut(strong, weak, false);
+        if (this.rumbling && this.pictureOn) this.rumbleOut(strong, weak, null);
       }, RUMBLE_HOLD_MS);
     }
     const pads = this.o.gamepads?.() ?? navigator.getGamepads?.() ?? [];
-    if (counted && this.feedback.rumble_pads === undefined) {
+    if (counted === "rumble" && this.feedback.rumble_pads === undefined) {
       const seen = rumblePads(pads);
       this.feedback.rumble_pads = seen.pads;
       this.feedback.rumble_actuators = seen.actuators;
     }
     void sendRumble(this.o.dualSense ?? this.o.padRumble, pads, strong, weak).then((path) => {
-      if (counted) {
+      if (counted === "rumble") {
         this.feedback[`rumble_${path}`]++;
         if (path !== "none") this.feedback.rumble_played++;
+      } else if (counted === "haptics") {
+        this.feedback[`haptics_rumble_${path}`] = (this.feedback[`haptics_rumble_${path}`] ?? 0) + 1;
       }
       if (path === this.rumblePath || this.rumblePathLines >= 6) return;
       this.rumblePath = path;
@@ -2918,9 +3304,14 @@ export class RemotePlayStream {
   /** Playing the current rumble level again before the browser's second runs out. */
   private rumbleHold: ReturnType<typeof setTimeout> | null = null;
 
+  /** The console's controller effects so far, for the session's record. */
+  private padFeedback(): RpPadFeedback {
+    return { dualsense: !!this.o.dualSense, ...this.feedback };
+  }
+
   /** Stop the motors (the stream paused, the window was left, the page went away). */
   private stopRumble(): void {
-    if (this.rumbling) this.rumbleOut(0, 0, false);
+    if (this.rumbling) this.rumbleOut(0, 0, null);
   }
 
   /** One `[5][Opus packet]` mic frame; dropped while the socket is down. */
@@ -2960,6 +3351,7 @@ export class RemotePlayStream {
 
   private finish(): void {
     this.device?.stop();
+    clearTimeout(this.deviceTimer);
     if (this.ended) return;
     this.ended = true;
     this.stopRumble();
@@ -2978,17 +3370,21 @@ export class RemotePlayStream {
           ? { decode_facts: { ...this.decodeFacts, ...(this.drawOnTick ? { frames_superseded: this.newest.superseded } : {}) } }
           : {}),
         picture_input: this.input || null,
+        ...(this.deviceVideo ? { device_video: this.deviceVideo.facts() } : {}),
         page_stalls: { over_ms: StallMeter.STALL_MS, count: this.stalls.stalls, longest_ms: Math.round(this.stalls.longestMs), total_ms: Math.round(this.stalls.totalMs) },
       });
       this.diag.end(this.endReason ?? (this.stopping ? "stopped" : this.engineEnded ? "ended" : "closed"));
       // The controller effects: what came, and (the desktop app) what its readers did with it.
       const diag = this.diag;
-      const fed = { dualsense: !!this.o.dualSense, ...this.feedback };
+      const fed = this.padFeedback();
       diag.set({ pad_feedback: fed });
+      // Once a session, in the log too: what the PS5 sent for the controller and where each kind
+      // went (#1435: on a device nobody has, this is what shows effects arriving and being dropped).
+      log.info("remote-play", `controller effects from the PS5: ${padFeedbackLine(padFeedbackCounts(fed, !!this.o.padLight))}`);
       // Taken again once the readers answer: a rumble's path is known only once its write is
       // answered, which may be after the end.
       void this.o.padStats?.().then(
-        (native) => native && diag.set({ pad_feedback: { dualsense: !!this.o.dualSense, ...this.feedback, native } }),
+        (native) => native && diag.set({ pad_feedback: { ...this.padFeedback(), native } }),
         () => {},
       );
     }
@@ -3084,7 +3480,7 @@ export class RemotePlayStream {
     if (s.rumble) {
       this.feedback.rumble_received++;
       if (!this.pictureOn || (this.o.rumble && !this.o.rumble())) return;
-      this.rumbleOut(s.rumble[0], s.rumble[1], true);
+      this.rumbleOut(s.rumble[0], s.rumble[1], "rumble");
       return;
     }
     if (s.light) {
@@ -3186,7 +3582,7 @@ export class RemotePlayStream {
             code: "console_ended",
             detail: why,
             ...(guestPicked ? { guestPicked } : {}),
-            ...(sameUser && !guestPicked ? { sameUser } : {}),
+            ...(sameUser && !guestPicked ? { sameUser, ...(this.sameUserInFront ? { frontFromStart: true } : {}) } : {}),
           });
         }
         break;
@@ -3236,6 +3632,7 @@ export class RemotePlayStream {
     this.received++;
     // No WebCodecs, and the media player not started yet (see `openVideo`): nothing takes frames.
     if (typeof EncodedVideoChunk === "undefined" && !this.device) return;
+    if (this.deviceBuilds) return;
     const key = isKeyframe(payload, this.hevc);
     // Behind, and staying behind (BacklogGate): old pictures are no use to someone playing.
     // Skip to a keyframe, and ask the console for one now.
@@ -3336,6 +3733,8 @@ export class RemotePlayStream {
     );
     this.rebuilds++;
     this.decoderRestarts++;
+    // With the picture tools on they may be the reason: after a second time it goes on without.
+    if (this.deviceVideo?.path === "shaders" && this.rebuilds > 1) return this.deviceToolsOff("device", "no picture came");
     this.video = null;
     try {
       old?.close();
@@ -3397,7 +3796,8 @@ export class RemotePlayStream {
     if (this.device) {
       // On the screen already, behind the page: only its shape matters here.
       frame.close();
-      this.drawn(fw, fh, { w: fw, h: fh }, fw / fh);
+      const h = this.deviceVideo?.path === "shaders" ? cropRect(fw, fh, this.tools.crop219).h : fh;
+      this.drawn(fw, fh, { w: fw, h }, fw / h);
       return;
     }
     let out = { w: fw, h: fh };
@@ -3428,13 +3828,18 @@ export class RemotePlayStream {
           return;
         }
         if (this.planes && isPlaneFormat(frame.format)) return this.drawPlanes(frame);
-        const tools = this.passOff ? DEFAULT_PICTURE : this.tools;
+        if (this.chipBusy(d.pass, frame)) return;
+        this.placeFor(d.pass, fw, fh);
+        const tools = this.toolsNow();
         const t0 = performance.now();
+        this.useNetwork(d.pass);
+        let to: { w: number; h: number } | null;
         try {
           const band = cropRect(fw, fh, tools.crop219).h;
           shape = fw / band;
-          const to = upscales(tools) ? upscaleSize({ w: fw, h: band }, this.boxPx()) : null;
-          out = d.pass.render(frame, fw, fh, tools, to);
+          to = upscales(tools) ? upscaleSize({ w: fw, h: band }, this.boxPx()) : null;
+          if (to && this.pace?.work) d.pass.begin(); // watchChip ends it, and only then
+          out = d.pass.render(frame, fw, fh, tools, to, this.compareAt);
           this.input = "frame";
         } catch (e) {
           if (d.pass.lost) {
@@ -3444,7 +3849,9 @@ export class RemotePlayStream {
           this.glFailed(String(e));
           return this.drawFrame(frame);
         }
+        this.noteUpscale(tools, to, d.pass);
         this.checkSlow(t0, tools);
+        if (to) this.watchChip(d.pass, t0);
       } else {
         // No WebGL: the picture as it is.
         if (needsPass(this.tools)) this.picturePassOff("failed");
@@ -3458,12 +3865,19 @@ export class RemotePlayStream {
     frame.close();
   }
 
+  private noteUpscale(tools: PictureTools, to: unknown, pass: PicturePass): void {
+    this.upscaled = !upscales(this.tools) ? null : !upscales(tools) ? "off" : !to ? null : tools.enhance === "smart" && pass.drewNet ? "smart" : "fsr";
+  }
+
   /** A device that cannot keep up gets the plain picture back, then the 2D canvas. */
   private checkSlow(t0: number, tools: PictureTools): void {
     this.slowFrames = performance.now() - t0 > 12 ? this.slowFrames + 1 : 0;
     if (this.slowFrames > 30) {
       this.slowFrames = 0;
-      if (needsPass(tools)) this.picturePassOff("slow");
+      const pace = this.pace;
+      if (pace?.down()) {
+        this.easeOff();
+      } else if (needsPass(tools)) this.picturePassOff("slow");
       else this.glFailed("too slow on this device");
     }
   }
@@ -3473,6 +3887,8 @@ export class RemotePlayStream {
   private drawPlanes(frame: VideoFrame): void {
     const reader = this.planes;
     if (!reader) return this.drawFrame(frame);
+    // The graphics chip still works on the last picture: this one waits, unless a newer comes.
+    if (this.drawer?.kind === "gl" && this.chipBusy(this.drawer.pass, frame)) return;
     if (this.planesBusy) {
       this.planesNext?.close();
       this.planesNext = frame;
@@ -3484,9 +3900,9 @@ export class RemotePlayStream {
     const fh = frame.displayHeight;
     const next = () => {
       this.planesBusy = false;
-      const n = this.planesNext;
+      const f = this.planesNext;
       this.planesNext = null;
-      if (n) this.drawFrame(n);
+      if (f) this.drawFrame(f);
     };
     reader
       .read(frame)
@@ -3529,12 +3945,16 @@ export class RemotePlayStream {
           return;
         }
         this.planesShort = 0;
-        const tools = this.passOff ? DEFAULT_PICTURE : this.tools;
+        this.placeFor(d.pass, fw, fh);
+        const tools = this.toolsNow();
         const band = cropRect(fw, fh, tools.crop219).h;
+        this.useNetwork(d.pass);
+        const drawFrom = performance.now();
         const to = upscales(tools) ? upscaleSize({ w: fw, h: band }, this.boxPx()) : null;
+        if (to && this.pace?.work) d.pass.begin();
         let out: { w: number; h: number };
         try {
-          out = d.pass.render(planes, fw, fh, tools, to);
+          out = d.pass.render(planes, fw, fh, tools, to, this.compareAt);
         } catch (e) {
           frame.close();
           if (d.pass.lost) return;
@@ -3543,9 +3963,11 @@ export class RemotePlayStream {
           return;
         }
         this.input = `${planes.format.toLowerCase()}-planes${reader.mode === "visible" ? "" : `-${reader.mode}`}`;
+        this.noteUpscale(tools, to, d.pass);
         this.checkSlow(t0, tools);
         this.drawn(fw, fh, out, fw / band);
         frame.close();
+        if (to) this.watchChip(d.pass, drawFrom);
       })
       .catch((e) => {
         // The copy failed: frames go to WebGL as frames from now on.
@@ -3776,7 +4198,7 @@ export class RemotePlayStream {
       },
     };
     const video: VideoDecoder = this.device
-      ? (new AndroidVideoDecoder(init, { width: this.o.width, height: this.o.height, fps: this.o.fps ?? 60 }) as unknown as VideoDecoder)
+      ? (new AndroidVideoDecoder(init, { width: this.o.width, height: this.o.height, fps: this.o.fps ?? 60 }, undefined, (r) => video === this.video && this.fromDevice(r)) as unknown as VideoDecoder)
       : new VideoDecoder(init);
     this.video = video;
     const configure = async (codec: string, description?: Uint8Array) => {
@@ -3804,6 +4226,12 @@ export class RemotePlayStream {
       this.codec = codec;
       this.lastVideoCfg = cfg;
       try {
+        if (this.deviceVideo) {
+          const plan = this.devicePlan();
+          sendPlan(plan);
+          this.deviceBuilds = false;
+          this.deviceVideo.start(plan ? "shaders" : "direct");
+        }
         video.configure(cfg);
         this.noteVideoPath(cfg);
         this.videoDecoderEvent("configure");

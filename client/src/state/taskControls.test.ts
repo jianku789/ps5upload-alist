@@ -62,6 +62,21 @@ describe("real task controls", () => {
     askInstall.mockReset().mockResolvedValue(true);
   });
 
+  // #1430: a list of links the engine works through.
+  it("stops a list of download links on the engine", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      asked.push(new URL(url, "http://e").pathname);
+      return Promise.resolve(new Response(JSON.stringify({ lists: [] })));
+    });
+    const current = task({ owner: "archive-download", listId: "l1" });
+    expect(taskCapabilities(current)).toMatchObject({ canCancel: true, canRetry: false });
+    expect(await commandTask(current, "cancel")).toBe(true);
+    expect(asked).toEqual(["/api/archive-links/l1/cancel", "/api/archive-links"]);
+    vi.unstubAllGlobals();
+    expect(taskCapabilities({ ...current, status: "done" }).canCancel).toBe(false);
+  });
+
   // #992: a stream install's row (Activity, the task list) had no Cancel, so on a phone it could
   // only be stopped on the PS5. Its task now names the queue item running it.
   it("offers Cancel on a running install row and stops it through the queue after asking", async () => {

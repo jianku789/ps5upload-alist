@@ -2197,6 +2197,22 @@ async fn a_console_file_download_refuses_a_bad_path_before_asking_the_console() 
 }
 
 #[tokio::test]
+async fn a_capture_preview_is_refused_for_anything_but_a_capture() {
+    let app = app();
+    for path in [
+        "%2Fdata%2Fa.jpg",
+        "%2Fuser%2Fhome%2Fa.png",
+        "%2Fuser%2Fav_contents%2Fphoto%2F..%2F..%2Fhome%2Fa.jpg",
+        "",
+    ] {
+        let url = format!("/api/ps5/captures/thumb?addr=192.0.2.1&path={path}&size=1&mtime=1");
+        let r = get(&app, &url).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(json_of(r).await["error"], "bad_path", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn title_meta_fetch_refuses_anything_but_a_title_page_before_fetching() {
     let app = app();
     for url in [
@@ -2278,4 +2294,114 @@ async fn languages_are_listed_and_an_unknown_one_is_refused() {
         .to_string();
     assert!(text.contains("xx"), "{text}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A route that takes no body answers only once the body is in: else the connection is closed with
+/// it still waiting, and the end of a long answer is lost.
+#[tokio::test]
+async fn a_body_no_route_reads_is_taken_in_before_the_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let serve = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app().into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+    let head = format!("POST /api/no-such-route HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let early = tokio::time::timeout(Duration::from_millis(400), s.read_buf(&mut buf)).await;
+    assert!(early.is_err(), "answered before the body was there");
+    s.write_all(b"{}").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 404"), "{text}");
+    assert!(text.contains("}"), "the whole answer: {text}");
+    serve.abort();
+}
+
+/// A person's own library for one game: what the request itself gets wrong is refused before any
+/// console is asked (the address here answers nothing).
+#[tokio::test]
+async fn a_library_for_a_game_is_checked_before_the_console_is_asked() {
+    let app = app();
+    let elf = {
+        let mut b = vec![0u8; 0x100];
+        b[..4].copy_from_slice(b"\x7fELF");
+        b
+    };
+    let add = |query: &str, body: &[u8]| {
+        request(
+            Method::POST,
+            &format!("/api/ps5/game-libraries/add?{query}"),
+            LOOPBACK,
+        )
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(body.to_vec()))
+        .unwrap()
+    };
+    let game = "addr=127.0.0.1&title_id=PPSA01234";
+    for (query, body, status, reason) in [
+        (format!("{game}&name=eboot.bin"), &elf[..], 400, "bad_name"),
+        (format!("{game}&name=..%2F.."), &elf[..], 400, "bad_name"),
+        (
+            format!("{game}&name=libSceAgc.sprx"),
+            &b"not one"[..],
+            400,
+            "not_a_library",
+        ),
+        (
+            "addr=127.0.0.1&title_id=..%2Fx&name=libSceAgc.sprx".into(),
+            &elf[..],
+            400,
+            "bad_request",
+        ),
+        (
+            "addr=127.0.0.1&title_id=CUSA01234&name=libSceAgc.sprx".into(),
+            &elf[..],
+            409,
+            "not_a_folder",
+        ),
+    ] {
+        let r = call(&app, add(&query, body)).await;
+        assert_eq!(r.status().as_u16(), status, "{query}");
+        assert_eq!(json_of(r).await["reason"], reason, "{query}");
+    }
+    let r = call(
+        &app,
+        add("title_id=PPSA01234&name=libSceAgc.sprx", &elf[..]),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "a change names its console"
+    );
+    let r = post_json(
+        &app,
+        "/api/ps5/game-libraries/remove",
+        r#"{"addr":"127.0.0.1","title_id":"PPSA01234","name":"../eboot.bin"}"#,
+    )
+    .await;
+    assert_eq!(json_of(r).await["reason"], "bad_name");
+    let v = json_of(
+        get(
+            &app,
+            "/api/ps5/game-libraries?addr=127.0.0.1&title_id=CUSA01234",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (&v["supported"], &v["reason"]),
+        (&json!(false), &json!("not_a_folder"))
+    );
 }

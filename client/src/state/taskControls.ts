@@ -1,5 +1,7 @@
 import { saveBackupRunsApi } from "../api/saveBackup";
 import { cancelStaging } from "../lib/browserStaging";
+import { archiveLinksApi } from "../api/archiveLinks";
+import { changeArchiveLists } from "./archiveLinks";
 import { cancelConsoleTaskRow } from "./consoleTasks";
 import { useFpkgConversion } from "./fpkgConversion";
 import { useFsBulkOpStore } from "./fsBulkOp";
@@ -104,6 +106,7 @@ export function taskCapabilities(task: Task): TaskCapabilities {
   }
   if (
     control.owner === "remote-fetch" ||
+    control.owner === "archive-download" ||
     control.owner === "browser-staging" ||
     control.owner === "save-backup-run"
   ) {
@@ -183,6 +186,14 @@ export async function commandTask(task: Task, command: TaskCommand): Promise<boo
     if (control.owner === "link-download") {
       await invoke("pkg_remote_download_cancel", { id: control.downloadId });
       return true;
+    }
+    if (control.owner === "archive-download") {
+      try {
+        await changeArchiveLists(() => archiveLinksApi.cancel(control.listId));
+        return true;
+      } catch (e) {
+        return cancelFailed(e);
+      }
     }
     if (control.owner === "browser-staging") return cancelStaging(control.stagingId);
     if (control.owner === "remote-fetch") {

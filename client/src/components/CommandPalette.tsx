@@ -19,7 +19,7 @@ import { useTr, type Translator } from "../state/lang";
 import { useBetaFeaturesStore } from "../state/betaFeatures";
 import { isTauriEnv } from "../lib/tauriEnv";
 import {
-  FIXED_NAV_ITEMS,
+  UNSECTIONED_NAV_ITEMS,
   isPinnableNav,
   MAX_PINNED,
   NAV_ITEMS,
@@ -30,6 +30,7 @@ import {
 } from "../layout/navItems";
 import { useNavSidebarStore } from "../state/navSidebar";
 import { isIOS, isMacOrLinuxDesktop } from "../lib/platform";
+import { openSendText } from "../state/sendText";
 
 /**
  * Command palette — Cmd/Ctrl+K. Lists navigation targets and a small
@@ -105,7 +106,7 @@ interface Command {
 }
 
 /**
- * The palette's screens: Home, Play and Bug report, then the user's pinned screens in pin order,
+ * The palette's screens: the ones outside the sections (Home, Play, …), then the user's pinned screens in pin order,
  * then the rest in sidebar order (same visibility rules as the sidebar).
  */
 export function paletteScreens(
@@ -115,7 +116,7 @@ export function paletteScreens(
   const shown = (i: NavItem) =>
     navItemOffered(i, { inBrowser: where.inBrowser, macOrLinux: where.macOrLinux }) &&
     navItemVisible(i, where.betaEnabled);
-  return [...FIXED_NAV_ITEMS, ...pinnedFirst(NAV_ITEMS, pinned)].filter(shown);
+  return [...UNSECTIONED_NAV_ITEMS, ...pinnedFirst(NAV_ITEMS, pinned)].filter(shown);
 }
 
 /**
@@ -284,6 +285,21 @@ function useCommands(
             },
           ]
         : []),
+      // Text for the field that is open on the selected PS5 (#1446).
+      ...(host
+        ? [
+            {
+              id: "ps5:send-text",
+              label: tr("send_text_title", undefined, "Send text to the PS5"),
+              keywords: ["paste", "type", "keyboard", "clipboard", "url", "path", "address"],
+              group: "Play" as const,
+              run: () => {
+                close();
+                openSendText(host);
+              },
+            },
+          ]
+        : []),
       {
         id: "theme:toggle",
         label: tr("cmdpalette_toggle_theme", undefined, "Toggle theme"),
@@ -395,7 +411,7 @@ function useCommands(
         }),
       ),
     ];
-  }, [navigate, toggleTheme, close, tr, games, pinned, togglePinned, playable, commitAddress]);
+  }, [navigate, toggleTheme, close, tr, games, pinned, togglePinned, playable, commitAddress, host]);
 }
 
 /** The event a button sends to open the palette (it is otherwise opened by

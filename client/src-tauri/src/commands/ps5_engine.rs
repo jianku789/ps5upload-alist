@@ -178,7 +178,7 @@ pub async fn engine_diagnose(app: tauri::AppHandle) -> Result<JsonValue, String>
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorkItem {
     pub id: String,
-    /// `upload`, `download`, `install`, `share`, or `job` (a conversion, a build…).
+    /// `upload`, `download`, `install`, `share`, `payload` (one that waits for an install), or `job` (a conversion, a build…).
     pub kind: String,
     pub label: String,
 }
@@ -1383,6 +1383,14 @@ pub struct CheatsDeleteReq {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CheatsDeleteFileReq {
+    #[serde(default)]
+    pub addr: Option<String>,
+    pub title_id: String,
+    pub file: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CheatsEngineSetReq {
     #[serde(default)]
     pub addr: Option<String>,
@@ -1433,6 +1441,17 @@ pub async fn cheats_delete(req: CheatsDeleteReq) -> Result<JsonValue, String> {
     post_json(
         &url,
         &serde_json::json!({ "addr": req.addr, "title_id": req.title_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cheats_delete_file(req: CheatsDeleteFileReq) -> Result<JsonValue, String> {
+    let base = engine::url();
+    let url = format!("{base}/api/ps5/cheats/delete-file");
+    post_json(
+        &url,
+        &serde_json::json!({ "addr": req.addr, "title_id": req.title_id, "file": req.file }),
     )
     .await
 }
@@ -3348,11 +3367,15 @@ pub async fn rar_packages(req: RarInspectReq) -> Result<JsonValue, String> {
 
 /// Identify a package already on the console (R6, #370). Proxies `/api/pkg/console-probe`.
 #[tauri::command]
-pub async fn pkg_console_probe(host: String, path: String) -> Result<JsonValue, String> {
+pub async fn pkg_console_probe(
+    host: String,
+    path: String,
+    parts: Option<bool>,
+) -> Result<JsonValue, String> {
     let endpoint = format!("{}/api/pkg/console-probe", engine::url());
     post_json_long(
         &endpoint,
-        &serde_json::json!({ "host": host, "path": path }),
+        &serde_json::json!({ "host": host, "path": path, "parts": parts.unwrap_or(false) }),
     )
     .await
 }

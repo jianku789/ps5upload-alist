@@ -3099,12 +3099,22 @@ async fn each_post_tool_sends_what_its_route_reads() {
     let asked = route_of(
         &server,
         "saves_backup_now",
-        json!({"console": c, "title_id": "PPSA00001", "user_id": 1, "wait_s": 5}),
+        json!({"console": c, "title_id": "PPSA00001", "user_id": 1, "while_running": "now", "wait_s": 5}),
     )
     .await;
     assert_eq!(asked["path"], "/api/save-backup/now");
+    assert_eq!(asked["body"]["while_running"], "now");
     reads_as::<crate::save_backup::BackUpNowBody>(&asked["body"]);
     assert!(asked["body"].get("wait_s").is_none());
+
+    // Left out, the tool says it itself: the route alone would copy a running game's save.
+    let asked = route_of(
+        &server,
+        "saves_backup_now",
+        json!({"console": c, "title_id": "PPSA00001", "user_id": 1}),
+    )
+    .await;
+    assert_eq!(asked["body"]["while_running"], "later");
 
     let asked = route_of(
         &server,
@@ -3686,6 +3696,17 @@ async fn the_payload_and_console_tools_reach_their_routes() {
     .await;
     assert_eq!(asked["path"], "/api/payload/send");
     assert_eq!(asked["body"], json!({"host": "c", "payload_id": "kstuff"}));
+    let result = server
+        .tool(
+            "payloads_send",
+            json!({"console": "c", "payload_id": "kstuff", "wait_for_install": true}),
+        )
+        .await;
+    assert!(text_of(&result).starts_with("Nothing is sent yet"));
+    assert_eq!(
+        result["structuredContent"]["body"],
+        json!({"host": "c", "payload_id": "kstuff", "wait_for_install": true})
+    );
     let asked = route_of(
         &server,
         "files_hash",

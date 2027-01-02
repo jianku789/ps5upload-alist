@@ -7,14 +7,12 @@
 //! in the connection's start folder, and the browser walks down from there. Nothing here
 //! writes file contents.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::http_digest::Auth;
-use super::store::{
-    normalize_webdav_user_agent, Connection, Protocol, Secret, DEFAULT_USER_AGENT,
-};
+use super::store::{normalize_webdav_user_agent, Connection, Protocol, Secret, DEFAULT_USER_AGENT};
 use super::{Entry, Page, RemoteError, RemoteFile, RemoteFs};
 
 /// One request that is not a file's bytes (a listing, a delete, a rename), and how long a
@@ -102,6 +100,167 @@ fn read_limits(
         .timeout_per_read(Some(REQUEST_TIMEOUT))
 }
 
+/// Whether a read that the server sent on to `ip` may go there. `origin`: the addresses the
+/// connection's own server answered at; `near`: that server is on this computer or a private
+/// network itself, in every one of them.
+///
+/// The server the person named is theirs to name. Where it sends a read on to is the server's
+/// choice: never this computer, the unspecified or a link-local address (where clouds answer with
+/// credentials), and from a server out on the internet no machine of the home network either. A
+/// server at home that sends on to another address at home is normal (OpenList and AList do).
+fn redirect_allowed(ip: std::net::IpAddr, origin: &[std::net::IpAddr], near: bool) -> bool {
+    use std::net::IpAddr;
+    let ip = ip.to_canonical();
+    // The same machine under another name: only of a server that is near. One on the internet
+    // can put this computer's address beside its own in its name's answer.
+    if near && origin.iter().any(|o| o.to_canonical() == ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let shared = v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64;
+            !(v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (!near && (v4.is_private() || shared)))
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xffc0) == 0xfe80
+                || (!near && (first & 0xfe00) == 0xfc00))
+        }
+    }
+}
+
+/// Whether `ip` is this computer or a private network.
+fn is_near(ip: std::net::IpAddr) -> bool {
+    !redirect_allowed(ip, &[], false)
+}
+
+/// Where the connection's own server was when its name was first looked up.
+#[derive(Debug, Default)]
+struct Origin {
+    first: Vec<std::net::IpAddr>,
+    looked: bool,
+    /// Hosts a refusal was already written to the log for.
+    said: Vec<String>,
+}
+
+impl Origin {
+    /// On this computer or a private network, in every address it has.
+    fn near(&self) -> bool {
+        !self.first.is_empty() && self.first.iter().all(|ip| is_near(*ip))
+    }
+
+    /// Whether a connection may go to `ip`. `own`: it is for the saved server itself (its host and
+    /// its port); anything else is a hop the server chose, also its own name on another port.
+    /// `left_home`: this read already went through a server on the internet, so nothing on this
+    /// computer or the home network may follow, whoever sent it there (net_scope.h, the same rule).
+    fn allows(&self, ip: std::net::IpAddr, own: bool, left_home: bool) -> bool {
+        if left_home && is_near(ip) {
+            return false;
+        }
+        let near = self.near();
+        if !own {
+            return redirect_allowed(ip, &self.first, near);
+        }
+        // Its own name says where the server is, but only once. An address on this computer or
+        // the home network that it did not have at first is its DNS saying so later, which anyone
+        // who runs that name can do.
+        let ip = ip.to_canonical();
+        near || !is_near(ip) || self.first.iter().any(|o| o.to_canonical() == ip)
+    }
+}
+
+thread_local! {
+    /// The read this thread is making was sent through a server on the internet. ureq makes every
+    /// hop of a call on the calling thread and asks the resolver for each, a kept connection too.
+    static LEFT_HOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const REFUSED_HOP: &str =
+    "the server sent this read on to an address on this computer or the home \
+                           network, which is not followed";
+
+/// Name resolution for the reads, which follow redirects: every hop is held to [`Origin::allows`].
+/// At this level it also covers a name that resolves differently the second time.
+#[derive(Debug)]
+struct RedirectGuard {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+    /// The connection's own host, lower case, without brackets, and its port.
+    host: String,
+    port: u16,
+    origin: std::sync::Mutex<Origin>,
+}
+
+impl RedirectGuard {
+    fn new(host: &str, port: u16) -> Self {
+        Self {
+            inner: Default::default(),
+            host: host.trim_matches(['[', ']']).to_ascii_lowercase(),
+            port,
+            origin: Default::default(),
+        }
+    }
+}
+
+impl ureq::unversioned::resolver::Resolver for RedirectGuard {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let found = self.inner.resolve(uri, config, timeout)?;
+        // Through a proxy it is the proxy that connects, which the operator chose.
+        if crate::remote_pkg::goes_through_proxy(config, uri) {
+            return Ok(found);
+        }
+        let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        });
+        let own = host.eq_ignore_ascii_case(&self.host) && port == self.port;
+        let mut origin = self.origin.lock().unwrap_or_else(|e| e.into_inner());
+        if own && !origin.looked {
+            origin.looked = true;
+            origin.first = found.iter().map(|a| a.ip()).collect();
+            LEFT_HOME.set(LEFT_HOME.get() || found.iter().any(|a| !is_near(a.ip())));
+            return Ok(found);
+        }
+        let mut kept = self.empty();
+        let left = LEFT_HOME.get();
+        for addr in found.iter().filter(|a| origin.allows(a.ip(), own, left)) {
+            kept.push(*addr);
+        }
+        LEFT_HOME.set(left || kept.iter().any(|a| !is_near(a.ip())));
+        if kept.is_empty() {
+            // Once for each host, and the host alone: the rest of the address can hold a sign-in.
+            let to = host.to_ascii_lowercase();
+            if origin.said.len() < 8 && !origin.said.contains(&to) {
+                crate::log_warn!(
+                    "remote webdav: {} sent a read on to {to}, which is on this computer or the \
+                     home network: not followed (the saved server is {} such an address)",
+                    self.host,
+                    if origin.near() { "itself at" } else { "not at" }
+                );
+                origin.said.push(to);
+            }
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                REFUSED_HOP,
+            )));
+        }
+        Ok(kept)
+    }
+}
+
 fn put_limits(
     b: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
 ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
@@ -123,6 +282,9 @@ pub struct WebdavFs {
     auth: Arc<Auth>,
     /// Connection-level User-Agent for every request, including redirected reads.
     user_agent: String,
+    /// Reads end at Baidu's servers, which want their own name ([`PAN_USER_AGENT`]). Shared by the
+    /// connection's files, so only its first read is asked twice.
+    pan: Arc<AtomicBool>,
     pages: super::Pages,
 }
 
@@ -194,8 +356,10 @@ impl WebdavFs {
         };
         let mut fs = Self {
             // A pinned connection doesn't verify, so a redirect could lead reads anywhere.
-            agent: ureq::Agent::new_with_config(
+            agent: ureq::Agent::with_parts(
                 read_limits(builder(if pinned { 0 } else { 10 })).build(),
+                ureq::unversioned::transport::DefaultConnector::default(),
+                RedirectGuard::new(host, port),
             ),
             dav: timed(0),
             put: ureq::Agent::new_with_config(put_limits(builder(0)).build()),
@@ -203,6 +367,7 @@ impl WebdavFs {
             host: hostport,
             auth: Arc::new(auth),
             user_agent,
+            pan: Arc::default(),
             pages: Default::default(),
         };
         // Signing in = one PROPFIND of the start folder (or the root).
@@ -239,6 +404,7 @@ impl WebdavFs {
                 host: self.host.clone(),
                 auth: Arc::clone(&self.auth),
                 user_agent: self.user_agent.clone(),
+                pan: Arc::clone(&self.pan),
             }),
             path: normal(path),
             size,
@@ -489,7 +655,8 @@ impl std::io::Read for BodyReader {
 /// A file being written by one streamed PUT.
 struct WebdavWriter {
     tx: Option<tokio::sync::mpsc::Sender<BodyPiece>>,
-    job: tokio::task::JoinHandle<Result<(), RemoteError>>,
+    /// `None` once its result was taken: asking a finished task again panics.
+    job: Option<tokio::task::JoinHandle<Result<(), RemoteError>>>,
     path: String,
     /// The Content-Length, and what the request has taken of it.
     size: u64,
@@ -500,14 +667,24 @@ impl WebdavWriter {
     /// The PUT ended before its body did: its own failure says why.
     async fn ended_early(&mut self) -> RemoteError {
         self.tx = None;
-        match (&mut self.job).await {
-            Ok(Err(e)) => e,
-            Ok(Ok(())) => RemoteError::Io(format!(
+        match self.outcome().await {
+            Err(e) => e,
+            Ok(()) => RemoteError::Io(format!(
                 "the server answered before {} was all sent",
                 self.path
             )),
-            Err(e) => RemoteError::Io(format!("{e}")),
         }
+    }
+
+    /// How the PUT ended.
+    async fn outcome(&mut self) -> Result<(), RemoteError> {
+        let Some(job) = &mut self.job else {
+            return Err(RemoteError::Io(format!("{} was given up", self.path)));
+        };
+        // Waited for in place, so that a write that is dropped here leaves it for `abort`.
+        let ended = job.await;
+        self.job = None;
+        ended.unwrap_or_else(|e| Err(RemoteError::Io(format!("{e}"))))
     }
 }
 
@@ -534,16 +711,13 @@ impl super::RemoteWriter for WebdavWriter {
                 return Err(self.ended_early().await);
             }
         }
-        match (&mut self.job).await {
-            Ok(r) => r,
-            Err(e) => Err(RemoteError::Io(format!("{e}"))),
-        }
+        self.outcome().await
     }
 
     /// The body ends in an error, so the PUT fails rather than store a short file.
     async fn abort(mut self: Box<Self>) {
         self.tx = None;
-        let _ = (&mut self.job).await;
+        let _ = self.outcome().await;
     }
 }
 
@@ -557,6 +731,10 @@ fn auth_reason(status: u16) -> String {
 
 fn map_err(host: &str, e: ureq::Error) -> RemoteError {
     let s = e.to_string();
+    // Asking again leads to the same place.
+    if s.contains(REFUSED_HOP) {
+        return RemoteError::Unsupported(format!("{host}: {REFUSED_HOP}"));
+    }
     let l = s.to_ascii_lowercase();
     if l.contains("certificate") || l.contains("tls") || l.contains("handshake") {
         RemoteError::Io(format!("{host}: {s}"))
@@ -808,6 +986,32 @@ struct WebdavInner {
     host: String,
     auth: Arc<Auth>,
     user_agent: String,
+    pan: Arc<AtomicBool>,
+}
+
+/// The name Baidu's cloud storage wants for a file of more than about 20 MB. A WebDAV server that
+/// shows such storage (OpenList, AList) sends the reader to Baidu's servers for the bytes, and those
+/// refuse every other name.
+const PAN_USER_AGENT: &str = "pan.baidu.com";
+
+fn is_pan_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    // The tests' second server.
+    if cfg!(test) && h == "localhost" {
+        return true;
+    }
+    ["baidupcs.com", "pcs.baidu.com"].iter().any(|d| {
+        h.strip_suffix(d)
+            .is_some_and(|p| p.is_empty() || p.ends_with('.'))
+    })
+}
+
+/// Whether to ask again as [`PAN_USER_AGENT`]: Baidu's own server refused the default name. A name
+/// the person set for the connection is theirs.
+fn pan_refused(user_agent: &str, status: u16, answered_by: Option<&str>) -> bool {
+    user_agent == DEFAULT_USER_AGENT
+        && (400..500).contains(&status)
+        && answered_by.is_some_and(is_pan_host)
 }
 
 /// Whether a 206's `Content-Range` (when it has one) starts where the read asked. A server or a
@@ -851,15 +1055,34 @@ impl RemoteFile for WebdavFile {
                 let mut req = inner
                     .agent
                     .get(&url)
-                    .header("User-Agent", inner.user_agent.clone())
+                    .header(
+                        "User-Agent",
+                        if inner.pan.load(Ordering::Relaxed) {
+                            PAN_USER_AGENT
+                        } else {
+                            &inner.user_agent
+                        },
+                    )
                     .header("Range", format!("bytes={offset}-{end}"));
                 if let Some(a) = inner.auth.header("GET", &url) {
                     req = req.header("Authorization", a);
                 }
+                LEFT_HOME.set(false);
                 req.call().map_err(|e| map_err(&inner.host, e))
             };
             let mut resp = send()?;
             if resp.status().as_u16() == 401 && inner.auth.renew(challenges(&resp)) {
+                resp = send()?;
+            }
+            let answered_by = ureq::ResponseExt::get_uri(&resp).host().map(str::to_string);
+            if !inner.pan.load(Ordering::Relaxed)
+                && pan_refused(
+                    &inner.user_agent,
+                    resp.status().as_u16(),
+                    answered_by.as_deref(),
+                )
+            {
+                inner.pan.store(true, Ordering::Relaxed);
                 resp = send()?;
             }
             // Of a packed answer they would be the packed file's.
@@ -956,8 +1179,9 @@ impl RemoteFs for WebdavFs {
             base: self.base.clone(),
             host: self.host.clone(),
             auth: Arc::clone(&self.auth),
-            user_agent: self.user_agent.clone(),
             pages: Default::default(),
+            user_agent: self.user_agent.clone(),
+            pan: Arc::clone(&self.pan),
         };
         Ok(self.file(path, size, Some(ask)))
     }
@@ -1089,7 +1313,7 @@ impl RemoteFs for WebdavFs {
         });
         Ok(Box::new(WebdavWriter {
             tx: Some(tx),
-            job,
+            job: Some(job),
             path: path.to_string(),
             size,
             taken,
@@ -1208,6 +1432,223 @@ mod tests {
     use super::*;
 
     /// A 206 for another range than the one asked is refused, not copied as if it were it.
+    /// Where a server may send a read on to: never this computer or a link-local address, and
+    /// from the internet no machine at home; at home, another machine at home is normal.
+    #[test]
+    fn a_read_is_not_sent_on_to_this_computer_or_from_outside_into_the_home_network() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let public = [ip("203.0.113.9")];
+        let home = [ip("192.168.1.5")];
+        for refused in [
+            "127.0.0.1",
+            "127.8.8.8",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "fe80::1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(!redirect_allowed(ip(refused), &public, false), "{refused}");
+            assert!(
+                !redirect_allowed(ip(refused), &home, true),
+                "{refused} at home"
+            );
+        }
+        for inside in [
+            "10.0.0.1",
+            "172.16.5.5",
+            "192.168.86.100",
+            "100.64.0.7",
+            "fd00::5",
+            "::ffff:192.168.1.9",
+        ] {
+            assert!(
+                !redirect_allowed(ip(inside), &public, false),
+                "{inside} from outside"
+            );
+            assert!(
+                redirect_allowed(ip(inside), &home, true),
+                "{inside} at home"
+            );
+        }
+        for outside in [
+            "203.0.113.10",
+            "8.8.8.8",
+            "2001:db8::1",
+            "172.32.0.1",
+            "100.128.0.1",
+        ] {
+            assert!(redirect_allowed(ip(outside), &public, false), "{outside}");
+            assert!(redirect_allowed(ip(outside), &home, true), "{outside}");
+        }
+        // The same machine under another name is the server itself, when it is a near one.
+        assert!(redirect_allowed(ip("127.0.0.1"), &[ip("127.0.0.1")], true));
+        assert!(redirect_allowed(ip("::ffff:192.168.1.5"), &home, true));
+        assert!(is_near(ip("127.0.0.1")) && is_near(ip("192.168.1.5")) && !is_near(ip("8.8.8.8")));
+    }
+
+    /// A server on the internet runs its own name's DNS: it can put this computer's address
+    /// beside its own, or answer it later. Neither opens the way to this computer or the home.
+    #[test]
+    fn a_servers_own_name_cannot_point_the_read_at_this_computer() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let at = |first: &[&str]| Origin {
+            first: first.iter().map(|s| ip(s)).collect(),
+            looked: true,
+            said: Vec::new(),
+        };
+        // Both addresses in the first answer: not a near server, and no way in through the list.
+        let both = at(&["203.0.113.9", "127.0.0.1"]);
+        assert!(!both.near());
+        for hop in ["127.0.0.1", "192.168.1.9", "10.0.0.1", "169.254.169.254"] {
+            assert!(!both.allows(ip(hop), false, false), "{hop} as another hop");
+        }
+        // Its own name, later: what it had at first and anything out there, nothing near that is new.
+        assert!(
+            both.allows(ip("203.0.113.9"), true, false)
+                && both.allows(ip("203.0.113.77"), true, false)
+        );
+        assert!(
+            both.allows(ip("127.0.0.1"), true, false),
+            "it had that one at first"
+        );
+        let public = at(&["203.0.113.9"]);
+        for later in ["127.0.0.1", "192.168.1.1", "::1", "fd00::1"] {
+            assert!(
+                !public.allows(ip(later), true, false),
+                "{later} for its own name later"
+            );
+            assert!(
+                !public.allows(ip(later), false, false),
+                "{later} as another hop"
+            );
+        }
+        // A server at home stays free to move at home, and to send on to its own machine.
+        let home = at(&["192.168.1.5"]);
+        assert!(home.near());
+        for near in ["192.168.1.6", "10.0.0.2", "192.168.1.5"] {
+            assert!(
+                home.allows(ip(near), true, false) && home.allows(ip(near), false, false),
+                "{near}"
+            );
+        }
+        assert!(
+            !home.allows(ip("127.0.0.1"), false, false),
+            "this computer is not the NAS"
+        );
+        let here = at(&["127.0.0.1", "::1"]);
+        assert!(here.allows(ip("127.0.0.1"), false, false) && here.allows(ip("::1"), false, false));
+        assert!(
+            !here.allows(ip("127.0.0.2"), false, false),
+            "another service on this computer"
+        );
+        // Nothing known yet: nothing near is let through.
+        assert!(!Origin::default().allows(ip("127.0.0.1"), false, false));
+        // At home, out to the internet, and back: the last step is that server's, not the NAS's.
+        for back in [
+            "192.168.1.9",
+            "192.168.1.5",
+            "10.0.0.1",
+            "127.0.0.1",
+            "fd00::1",
+        ] {
+            assert!(
+                !home.allows(ip(back), false, true),
+                "{back} after the internet"
+            );
+            assert!(!home.allows(ip(back), true, true), "{back} by its own name");
+        }
+        assert!(home.allows(ip("203.0.113.9"), false, true));
+    }
+
+    /// The whole way: a server on this computer sends a read on to another loopback address,
+    /// where something else listens. Nothing connects there, and the read says why.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_redirect_to_another_service_on_this_computer_is_not_followed() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let other = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for c in other.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(c);
+            }
+        });
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let answer = if head.starts_with("PROPFIND") {
+                    let b = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/g.pkg</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>8</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                    format!("HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:{other_port}/install\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                };
+                let _ = c.write_all(answer.as_bytes());
+            }
+        });
+        let conn = Connection {
+            id: "t".into(),
+            name: "t".into(),
+            protocol: Protocol::Webdav,
+            host: "127.0.0.1".into(),
+            port,
+            share: String::new(),
+            user: String::new(),
+            start_path: "/dav".into(),
+            from_root: false,
+            host_key: None,
+            insecure_tls: false,
+            user_agent: None,
+        };
+        let fs = WebdavFs::connect(&conn, &Secret::None).await.unwrap();
+        let file = fs.open("/dav/g.pkg").await.unwrap();
+        let e = file.read_at(0, 8).await.unwrap_err().to_string();
+        assert!(e.contains("not followed"), "{e}");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "something connected there");
+    }
+
+    /// With a proxy set, a hop to a host in NO_PROXY is connected to directly, and held to the
+    /// same rule.
+    #[test]
+    fn a_hop_that_goes_around_the_proxy_is_checked_too() {
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+            .host("192.0.2.1")
+            .port(9)
+            .no_proxy("127.0.0.1")
+            .build()
+            .unwrap();
+        let agent = ureq::Agent::with_parts(
+            ureq::Agent::config_builder()
+                .proxy(Some(proxy))
+                .timeout_global(Some(std::time::Duration::from_millis(500)))
+                .build(),
+            ureq::unversioned::transport::DefaultConnector::default(),
+            RedirectGuard::new("dav.example", 443),
+        );
+        let e = agent
+            .get(format!("http://{}/install", other.local_addr().unwrap()))
+            .call()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(REFUSED_HOP), "{e}");
+        assert!(other.accept().is_err(), "something connected there");
+    }
+
     #[test]
     fn a_redirect_that_leaves_the_usual_port_out_is_on_the_same_server() {
         for (base, to, path) in [
@@ -1253,7 +1694,7 @@ mod tests {
             drop(rx); // the request is over
             Box::new(WebdavWriter {
                 tx: Some(tx),
-                job: tokio::spawn(async move { answer }),
+                job: Some(tokio::spawn(async move { answer })),
                 path: "/d/a.bin".into(),
                 size: 1000,
                 taken: Arc::new(AtomicU64::new(taken)),
@@ -1274,7 +1715,45 @@ mod tests {
         assert!(e.to_string().contains("was all sent"), "{e}");
     }
 
-    /// The same with a real request, a file with nothing in it too.
+    /// The server hung up in the middle: the failure is taken once, and giving the file up after it
+    /// asked the finished request again and panicked (found by Emutron).
+    #[tokio::test]
+    async fn a_server_that_hangs_up_in_the_middle_is_an_error_and_no_panic() {
+        use super::super::{send_file, PutProgress, RemoteWriter};
+        let cut = || {
+            let (tx, rx) = tokio::sync::mpsc::channel::<BodyPiece>(PUT_QUEUE);
+            drop(rx);
+            Box::new(WebdavWriter {
+                tx: Some(tx),
+                job: Some(tokio::spawn(async {
+                    Err(RemoteError::Io("nas: connection reset".into()))
+                })),
+                path: "/d/a.bin".into(),
+                size: 1000,
+                taken: Arc::new(AtomicU64::new(10)),
+            })
+        };
+        let local = crate::remote::store::test_dir().join("cut.bin");
+        std::fs::write(&local, [1u8; 1000]).unwrap();
+        let progress = PutProgress {
+            add: Box::new(|_| {}),
+            cancel: Default::default(),
+        };
+        let file = tokio::fs::File::open(&local).await.unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        let e = send_file(file, cut(), &progress, limit, "/d/a.bin")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("connection reset"), "{e}");
+        // Whatever is asked of it afterwards has an answer too.
+        let mut w = cut();
+        w.write(b"a").await.unwrap_err();
+        w.write(b"b").await.unwrap_err();
+        w.finish().await.unwrap_err();
+        cut().abort().await;
+    }
+
+    /// An answer at once, with a real request, and for a file with nothing in it too.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_is_written_to_a_server_that_answers_at_once() {
         use std::io::{Read, Write};
@@ -1347,6 +1826,96 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             w.finish().await.unwrap();
         }
+    }
+
+    /// A server that cuts the connection while a backup is being sent: the backup is sent again,
+    /// and is there whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_cut_off_part_way_is_sent_again() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (arrived, puts) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut put = 0;
+            while let Ok((mut s, _)) = l.accept() {
+                let mut buf = vec![0u8; 16 * 1024];
+                let mut got = Vec::new();
+                let head = loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    got.extend_from_slice(&buf[..n]);
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    if n == 0 {
+                        break 0;
+                    }
+                };
+                if !got.starts_with(b"PUT") {
+                    let b = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/d/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response></D:multistatus>";
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                            b.len()
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
+                put += 1;
+                if put == 1 {
+                    continue; // most of the body unread: the connection is reset
+                }
+                while got.len() - head < 4 << 20 {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = arrived.send((put, got.len() - head));
+            }
+        });
+        let conn = Connection {
+            id: "t".into(),
+            name: "t".into(),
+            protocol: Protocol::Webdav,
+            host: "127.0.0.1".into(),
+            port,
+            share: String::new(),
+            user: "u".into(),
+            start_path: "/d".into(),
+            from_root: false,
+            host_key: None,
+            insecure_tls: false,
+            user_agent: None,
+        };
+        let secret = Secret::Password {
+            password: "p".into(),
+        };
+        let fs = WebdavFs::connect(&conn, &secret).await.unwrap();
+        let local = crate::remote::store::test_dir().join("again.zip");
+        std::fs::write(&local, vec![5u8; 4 << 20]).unwrap();
+        let progress = super::super::PutProgress {
+            add: Box::new(|_| {}),
+            cancel: Default::default(),
+        };
+        let rt = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| {
+            crate::save_backup_pass::with_retries(
+                &[std::time::Duration::ZERO; 3],
+                "again.zip",
+                || {
+                    rt.block_on(fs.put_file("/d/again.zip", &local, &progress))
+                        .map_err(|e| e.to_string())
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(puts.try_recv(), Ok((2, 4 << 20)));
     }
 
     #[test]
@@ -1616,9 +2185,7 @@ mod tests {
                     "<D:resourcetype/><D:getcontentlength>{size}</D:getcontentlength>"
                 ));
             }
-            out.push_str(
-                "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-            );
+            out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
         }
         out.push_str("</D:multistatus>");
         out
@@ -1639,10 +2206,7 @@ mod tests {
         if first > end {
             return dav_reply("416 Range Not Satisfiable", "", b"");
         }
-        let extra = format!(
-            "Content-Range: bytes {first}-{end}/{}\r\n",
-            data.len()
-        );
+        let extra = format!("Content-Range: bytes {first}-{end}/{}\r\n", data.len());
         dav_reply("206 Partial Content", &extra, &data[first..=end])
     }
 
@@ -1672,9 +2236,7 @@ mod tests {
             }
             // GET lets ureq follow its own redirect. Both hops must carry the configured UA.
             ("GET", "/dav/a.txt") => {
-                let location = format!(
-                    "Location: http://127.0.0.1:{port}/dav/redirected.txt\r\n"
-                );
+                let location = format!("Location: http://127.0.0.1:{port}/dav/redirected.txt\r\n");
                 dav_reply("302 Found", &location, b"")
             }
             ("GET", "/dav/redirected.txt") => dav_file_reply(req),
@@ -1770,7 +2332,8 @@ mod tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
-                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                             if let Some(req) = read_loopback_request(&mut stream) {
                                 let reply = loopback_dav_reply(&req, port);
                                 worker_seen.lock().unwrap().push(req);
@@ -1800,11 +2363,124 @@ mod tests {
 
     impl Drop for DavLoopback {
         fn drop(&mut self) {
-            self.stop
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
+        }
+    }
+
+    /// OpenList in front of Baidu's storage: the share sends a read on to Baidu's server, which
+    /// refuses every name but its own. Asked once more, and from then on with that name at once.
+    #[tokio::test]
+    async fn a_read_sent_on_to_baidu_uses_the_name_it_wants() {
+        use std::io::{Read, Write};
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listen.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for c in listen.incoming() {
+                let Ok(mut c) = c else { return };
+                let log = Arc::clone(&log);
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if c.read(&mut b).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(b[0]);
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    let field = |n: &str| {
+                        head.lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase().strip_prefix(n).map(str::to_string)
+                            })
+                            .unwrap_or_default()
+                    };
+                    let agent = field("user-agent: ");
+                    let pan = field("host: ").starts_with("localhost");
+                    let line = head.lines().next().unwrap().to_string();
+                    log.lock().unwrap().push((
+                        pan,
+                        agent.clone(),
+                        !field("authorization: ").is_empty(),
+                    ));
+                    let answer = if line.starts_with("PROPFIND") {
+                        let b = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/g.pkg</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>8</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                        format!("HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                    } else if !pan {
+                        format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/file?sign=a%2Fb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else if agent != "pan.baidu.com" {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .into()
+                    } else {
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/8\r\nContent-Length: 8\r\nConnection: close\r\n\r\nthe game".into()
+                    };
+                    let _ = c.write_all(answer.as_bytes());
+                });
+            }
+        });
+        let mut conn = Connection {
+            id: "t".into(),
+            name: "t".into(),
+            protocol: Protocol::Webdav,
+            host: "127.0.0.1".into(),
+            port,
+            share: String::new(),
+            user: "me".into(),
+            start_path: "/alias".into(),
+            from_root: false,
+            host_key: None,
+            insecure_tls: false,
+            user_agent: None,
+        };
+        let secret = Secret::Password {
+            password: "hunter2".into(),
+        };
+        let fs = WebdavFs::connect(&conn, &secret).await.unwrap();
+        let file = fs.open("/dav/g.pkg").await.unwrap();
+        seen.lock().unwrap().clear();
+        assert_eq!(file.read_at(0, 8).await.unwrap(), b"the game");
+        assert_eq!(file.read_at(0, 8).await.unwrap(), b"the game");
+        let got = std::mem::take(&mut *seen.lock().unwrap());
+        let agents: Vec<(bool, &str)> = got.iter().map(|(p, a, _)| (*p, a.as_str())).collect();
+        assert_eq!(
+            agents,
+            [
+                (false, "ps5upload"),
+                (true, "ps5upload"),
+                (false, "pan.baidu.com"),
+                (true, "pan.baidu.com"),
+                (false, "pan.baidu.com"),
+                (true, "pan.baidu.com")
+            ]
+        );
+        // The share's sign-in never goes to the other server.
+        assert!(
+            got.iter().all(|(pan, _, signed)| !(*pan && *signed)),
+            "{got:?}"
+        );
+
+        // A name the person chose is used as it is, and the refusal is told.
+        conn.user_agent = Some("Mine/1.0".into());
+        let fs = WebdavFs::connect(&conn, &secret).await.unwrap();
+        let file = fs.open("/dav/g.pkg").await.unwrap();
+        seen.lock().unwrap().clear();
+        assert!(file.read_at(0, 8).await.is_err());
+        assert!(seen.lock().unwrap().iter().all(|(_, a, _)| a == "mine/1.0"));
+
+        for (host, pan) in [
+            ("d.pcs.baidu.com", true),
+            ("allall02.baidupcs.com", true),
+            ("BaiduPCS.com", true),
+            ("notbaidupcs.com", false),
+            ("baidupcs.com.example.org", false),
+            ("pan.baidu.com", false),
+        ] {
+            assert_eq!(is_pan_host(host), pan, "{host}");
         }
     }
 
@@ -1833,7 +2509,10 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.name == "a.txt" && !e.is_dir));
-        assert!(listed.entries.iter().any(|e| e.name == "newdir" && e.is_dir));
+        assert!(listed
+            .entries
+            .iter()
+            .any(|e| e.name == "newdir" && e.is_dir));
         let file = fs.open("/dav/a.txt").await.unwrap();
         assert_eq!(file.read_at(1, 4).await.unwrap(), vec![1, 2, 3, 4]);
 
@@ -1885,7 +2564,7 @@ mod tests {
                 .iter()
                 .filter(|r| r.method == "PROPFIND" && r.target == "/alias")
                 .count()
-            >= 2
+                >= 2
         );
         // The redirected GET really was followed and served on the second hop.
         assert!(calls.contains(&("GET", "/dav/redirected.txt")));
@@ -1904,11 +2583,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_request_uses_its_connections_custom_user_agent_across_redirects() {
-        exercise_loopback_user_agent(
-            Some("  LivingRoom/2.7 (PC)  "),
-            "LivingRoom/2.7 (PC)",
-        )
-        .await;
+        exercise_loopback_user_agent(Some("  LivingRoom/2.7 (PC)  "), "LivingRoom/2.7 (PC)").await;
     }
 
     #[tokio::test]

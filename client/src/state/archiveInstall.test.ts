@@ -20,15 +20,12 @@ vi.mock("../api/links", () => ({
   pkgConsoleProbe: vi.fn(),
 }));
 vi.mock("../api/ps5", () => ({}));
-vi.mock("./tasks", () => ({
-  useTaskStore: {
-    getState: () => ({
-      registerTask: () => "t1",
-      updateTask: () => {},
-      finishTask: () => {},
-    }),
-  },
+const tasks = vi.hoisted(() => ({
+  registerTask: vi.fn((_: Record<string, unknown>) => "t1"),
+  updateTask: vi.fn(),
+  finishTask: vi.fn(),
 }));
+vi.mock("./tasks", () => ({ useTaskStore: { getState: () => tasks } }));
 vi.mock("./pkgLibrary", () => ({
   pkgLibraryStore: () => ({ getState: () => ({}) }),
 }));
@@ -40,10 +37,7 @@ import {
   queuedInstallPaths,
   removeArchiveLeftovers,
   scanArchiveLeftovers,
-  downloadArchiveParts,
   parseArchiveLinks,
-  stopArchiveDownload,
-  type ArchiveLinkDeps,
   chooseArchive,
   chooseArchivePackages,
   clearArchiveInstall,
@@ -195,160 +189,6 @@ describe("archive parts from download links", () => {
         " https://x/a.part1.rar \n\nhttps://x/a.part2.rar\nhttps://x/a.part1.rar\nnot a link\nftp://x/y.rar\n",
       ),
     ).toEqual(["https://x/a.part1.rar", "https://x/a.part2.rar"]);
-  });
-
-  function linkWorld(over: Partial<ArchiveLinkDeps> = {}) {
-    const log: string[] = [];
-    const deps: ArchiveLinkDeps = {
-      start: async (url) => {
-        log.push(`start ${url}`);
-        const name = url.split("/").pop() ?? "f";
-        return { download_id: name, path: `/dl/${name}`, total: 100 };
-      },
-      status: async (id) => ({
-        written: 100,
-        total: 100,
-        done: true,
-        cancelled: false,
-        error: null,
-        id,
-      }),
-      cancel: async (id) => void log.push(`cancel ${id}`),
-      sleep: async () => {},
-      ...over,
-    };
-    return { deps, log };
-  }
-
-  it("downloads every part in order, then opens the first part as the archive", async () => {
-    mod.listRarPackages.mockResolvedValue({
-      packages: [{ path: "a.pkg", size: 5 }],
-    });
-    const w = linkWorld();
-    await downloadArchiveParts(
-      A,
-      ["https://x/a.part2.rar", "https://x/a.part1.rar"],
-      false,
-      w.deps,
-    );
-    expect(w.log).toEqual([
-      "start https://x/a.part2.rar",
-      "start https://x/a.part1.rar",
-    ]);
-    expect(at(A)).toMatchObject({
-      archive: "/dl/a.part1.rar",
-      downloading: null,
-    });
-    expect(at(A)?.packages).toHaveLength(1);
-    expect(at(A)?.downloaded).toEqual(["/dl/a.part2.rar", "/dl/a.part1.rar"]);
-  });
-
-  it("shows which part is downloading and how far it is", async () => {
-    const seen: string[] = [];
-    let polls = 0;
-    const w = linkWorld({
-      status: async () => {
-        polls += 1;
-        return polls < 2
-          ? {
-              written: 40,
-              total: 100,
-              done: false,
-              cancelled: false,
-              error: null,
-            }
-          : {
-              written: 100,
-              total: 100,
-              done: true,
-              cancelled: false,
-              error: null,
-            };
-      },
-      sleep: async () => {
-        const d = at(A)?.downloading;
-        if (d) seen.push(`${d.index}/${d.count} ${d.written}/${d.total}`);
-      },
-    });
-    mod.listRarPackages.mockResolvedValue({ packages: [] });
-    await downloadArchiveParts(A, ["https://x/a.zip"], false, w.deps);
-    expect(seen).toContain("1/1 40/100");
-  });
-
-  it("stops at the part that fails and says which, keeping what it has", async () => {
-    const w = linkWorld({
-      status: async (id) =>
-        id === "a.part2.rar"
-          ? {
-              written: 10,
-              total: 100,
-              done: false,
-              cancelled: false,
-              error: "404 Not Found",
-            }
-          : {
-              written: 100,
-              total: 100,
-              done: true,
-              cancelled: false,
-              error: null,
-            },
-    });
-    await downloadArchiveParts(
-      A,
-      [
-        "https://x/a.part1.rar",
-        "https://x/a.part2.rar",
-        "https://x/a.part3.rar",
-      ],
-      false,
-      w.deps,
-    );
-    expect(at(A)?.error).toContain("404 Not Found");
-    expect(at(A)?.error).toContain("part 2 of 3");
-    expect(w.log).not.toContain("start https://x/a.part3.rar");
-    expect(mod.listRarPackages).not.toHaveBeenCalled();
-  });
-
-  it("can be stopped: the part being fetched is cancelled and nothing is opened", async () => {
-    const w = linkWorld({
-      status: async () => ({
-        written: 1,
-        total: 100,
-        done: false,
-        cancelled: false,
-        error: null,
-      }),
-      sleep: async () => stopArchiveDownload(A),
-    });
-    await downloadArchiveParts(A, ["https://x/a.part1.rar"], false, w.deps);
-    expect(w.log).toContain("cancel a.part1.rar");
-    expect(at(A)?.downloading).toBeNull();
-    expect(mod.listRarPackages).not.toHaveBeenCalled();
-  });
-
-  it("keeps a Stop pressed while the part's status was being read", async () => {
-    let reads = 0;
-    const w = linkWorld({
-      status: async () => {
-        // Pressed while this request is out, not during the pause between reads.
-        if (++reads === 1) stopArchiveDownload(A);
-        return { written: 1, total: 100, done: false, cancelled: false, error: null };
-      },
-      sleep: async () => {
-        if (reads > 3) throw new Error("the Stop was lost");
-      },
-    });
-    await downloadArchiveParts(A, ["https://x/a.part1.rar"], false, w.deps);
-    expect(reads).toBe(1);
-    expect(w.log).toContain("cancel a.part1.rar");
-    expect(at(A)?.downloading).toBeNull();
-  });
-
-  it("says so when none of the files is the first part of an archive", async () => {
-    const w = linkWorld();
-    await downloadArchiveParts(A, ["https://x/a.part2.rar"], false, w.deps);
-    expect(at(A)?.error).toBe("no_first_part");
   });
 });
 

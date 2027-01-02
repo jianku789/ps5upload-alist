@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Eye,
   EyeOff,
+  FilePlus2,
   Gamepad2,
   HardDriveDownload,
   Layers,
@@ -31,7 +32,7 @@ import { Button, Card, ErrorCard } from "../../components";
 // Direct import to avoid the barrel's circular-dep warning at build.
 import { useConfirm } from "../../components/ConfirmDialog";
 import { mgmtAddr, transferAddr } from "../../lib/addr";
-import { isBackportEligible } from "../../lib/backport";
+import { isBackportEligible, overlayBlocksTitle } from "../../lib/backport";
 import { krakenGameFor, krakenTitleIds } from "../../lib/mounter";
 import { isSmpMountSource } from "../../lib/mountPaths";
 import { gamesWithCopy } from "../../lib/spacePlan";
@@ -54,10 +55,13 @@ import { DisplacedInstallNotice } from "./DisplacedInstallNotice";
 import { DumpThisGame, isDumpable, useTitleDumpJobs } from "./DumpThisGame";
 import { GameLibsCrashHint, gameLibsChoices, gameLibsLabel, gameLibsState } from "./gameLibraries";
 import { useCollectionItems, useCollectionLoaded } from "./collectionLink";
+import { GameLocations, useConsoleInstall } from "./GameLocations";
 import { InstalledKindBadge, installedKindOf } from "./installedKind";
 import { readRunningApps } from "./runningAppsRead";
+import { OwnLibrariesPanel } from "./OwnLibraries";
 import { SmpNeededWarning, useSmpState } from "./SmpNeeded";
 import { asksAboutSource, uninstallChoices } from "./uninstallChoice";
+import { gameLocations } from "./whereStored";
 
 /** A game installed from a package is gone once uninstalled: say so when the Collection on
  *  this computer (once read) has no copy of it to install again. */
@@ -113,6 +117,26 @@ export function OnThisPs5Card({
   const smpStatus = smp.status === "checking" ? null : smp.status;
   const krakenTitle = !title.system && krakenTitleIds(smpStatus).has(title.titleId.toUpperCase());
   const krakenGame = krakenTitle ? krakenGameFor(smpStatus, title.titleId) : null;
+  // Where it is stored (#1445): its package on the PS5, and its folders and images on the drives.
+  const installRead = useConsoleInstall(
+    host,
+    title.titleId,
+    `${title.origin}|${title.source}|${title.installedAt ?? ""}`,
+    !title.system,
+  );
+  const drives = useLibraryStore((s) => libraryForHost(s, host));
+  const located = useMemo(
+    () =>
+      title.system
+        ? null
+        : gameLocations(title, drives, { pkg: installRead.install?.pkg, kraken: krakenGame?.path }),
+    [title, drives, installRead.install, krakenGame?.path],
+  );
+  // "Not found" only once everything that could say it has answered.
+  const allRead =
+    installRead.done &&
+    smp.status !== "checking" &&
+    (!title.source || (drives.entries !== null && !drives.loading));
   const ps5Kernel = useConnectionStore((s) => s.ps5Kernel);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<{ title: string; detail: string } | null>(null);
@@ -125,6 +149,7 @@ export function OnThisPs5Card({
   const [backportOpen, setBackportOpen] = useState(false);
   const [corpus, setCorpus] = useState<FakelibCorpus>(EMPTY_CORPUS);
   const [dumpOpen, setDumpOpen] = useState(false);
+  const [ownLibsOpen, setOwnLibsOpen] = useState(false);
   const dumpable = isDumpable(title);
   // One dump of a game at a time: while one is queued or running, its row says so.
   const dumping = useTitleDumpJobs(host, title.titleId).some(
@@ -172,6 +197,15 @@ export function OnThisPs5Card({
     [sdk, title.titleId],
   );
   const backportEligible = isBackportEligible(title, sdkRow, ps5Kernel);
+  // A system library of the person's own, for a PS5 game.
+  const ownLibs = !title.system && title.titleId.toUpperCase().startsWith("PPSA");
+  // Why one would not be used now: libraries are off for this game, or the helper can't place them.
+  const ownLibsNote =
+    libs?.choice === "off"
+      ? gameLibsLabel("off", tr)
+      : sdk.overlay?.state === "error" && overlayBlocksTitle(sdk.overlay, title.titleId)
+        ? tr("backport_overlay_unavailable", undefined, "Library overlay is not available")
+        : undefined;
 
   // Handed over for backporting: open the panel once.
   const handed = useRef(false);
@@ -273,12 +307,15 @@ export function OnThisPs5Card({
     // gone: the image is deleted after the uninstall, as its row under "On the PS5's drives" does.
     let deleteImage: string | undefined;
     let choices: ReturnType<typeof uninstallChoices> = null;
+    // Registered from a folder once, and installed from a package as well (#1416): the package goes.
+    let packageToo = false;
     if (asksAboutSource(t, { kraken: krakenTitle, smp: smpTitle })) {
       setBusy("uninstall");
       const src = await appUninstallSource(probe.host, t.titleId);
       setBusy(null);
       if (probe.isStale()) return;
       choices = uninstallChoices(src, tr);
+      packageToo = src.reason === "package_installed";
       if (choices) {
         const picked = await choose({
           title: confirmTitle,
@@ -347,7 +384,7 @@ export function OnThisPs5Card({
               undefined,
               "ShadowMount+ put this game on the home screen from a disk image. This removes it from the home screen, but ShadowMount+ adds it back on its next scan while the image is in one of its scan folders. Delete or move the image to keep it off. The image is not deleted.",
             )
-          : t.origin === "registered"
+          : t.origin === "registered" && !packageToo
           ? tr(
               "installed_uninstall_confirm_registered",
               undefined,
@@ -365,10 +402,14 @@ export function OnThisPs5Card({
     setBusy("uninstall");
     setActionError(null);
     try {
+      // The question spoke of this folder or image title alone (its files stay, or go with it):
+      // then only its registration is taken off. A package of the same game that the check
+      // above could not see is refused by the PS5's helper, by name, instead of uninstalled.
+      const ownRowOnly = t.origin === "registered" && !packageToo && !krakenTitle && !smpTitle;
       const res = await appUnregister(
         transferAddr(probe.host),
         t.titleId,
-        deleteSource ? { deleteSource } : undefined,
+        deleteSource ? { deleteSource } : ownRowOnly ? { registrationOnly: true } : undefined,
       );
       audit("app_uninstall", withConsolePrefix(probe.host, t.titleName), {
         context: t.titleId,
@@ -634,10 +675,8 @@ export function OnThisPs5Card({
           </span>
         )}
       </div>
-      {title.source && (
-        <p className="mb-3 truncate font-mono text-xs text-[var(--color-muted)]" title={title.source}>
-          {title.source}
-        </p>
+      {located && (
+        <GameLocations places={located.places} unknown={located.unknown && allRead} volumes={drives.volumes} />
       )}
       {kind === "disc" && smp.absent && (
         <div className="mb-3">
@@ -645,7 +684,7 @@ export function OnThisPs5Card({
         </div>
       )}
       {!title.system && (
-        <DisplacedInstallNotice host={host} titleId={title.titleId} name={title.titleName} />
+        <DisplacedInstallNotice found={installRead.displaced} name={title.titleName} />
       )}
       {actionError && (
         <div className="mb-3">
@@ -749,6 +788,18 @@ export function OnThisPs5Card({
             {gameLibsLabel(libs.choice, tr)}
           </Button>
         )}
+        {ownLibs && (
+          <Button
+            size="sm"
+            variant="ghost"
+            leftIcon={<FilePlus2 size={13} />}
+            aria-expanded={ownLibsOpen}
+            onClick={() => setOwnLibsOpen((o) => !o)}
+            data-testid="own-libraries-open"
+          >
+            {tr("own_libs_add", undefined, "Add a system library…")}
+          </Button>
+        )}
         {title.source && (
           <Button
             size="sm"
@@ -786,6 +837,19 @@ export function OnThisPs5Card({
           busy={busy === "libs"}
           disabled={busy !== null}
           onTurnOff={() => void setLibsChoice("off")}
+        />
+      )}
+      {/* What was added is listed without a press; only a game with libraries can have any. */}
+      {ownLibs && (ownLibsOpen || (libs !== undefined && !!title.source)) && (
+        <OwnLibrariesPanel
+          key={`${host}|${title.titleId}`}
+          host={host}
+          titleId={title.titleId}
+          name={title.titleName}
+          open={ownLibsOpen}
+          running={running}
+          note={ownLibsNote}
+          onAdded={() => setLibs((now) => now ?? { choice: "default", crashed: false })}
         />
       )}
       {sdk.truncated && !sdkRow && title.source && (

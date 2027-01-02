@@ -73,7 +73,8 @@ import {
   type SessionQuality,
 } from "../../state/remotePlay";
 import { ScreenTouchpad } from "./ScreenTouchpad";
-import { SAFE_MIDDLE, TouchControls, useTouchFirst, type TouchLayout } from "./TouchControls";
+import { SAFE_MIDDLE, TouchControls, type TouchLayout } from "./TouchControls";
+import { useTouchFirstHere } from "./touchFirst";
 import {
   canDocFullscreen,
   COARSE_QUERY,
@@ -130,7 +131,7 @@ import { kbmBlockReason, kbmButtonView, type KbmMode } from "../../lib/kbmInput"
 import { shortcutLabel } from "../../lib/kbmShortcuts";
 import { keysFor } from "../../lib/remotePlayStream";
 import { homeMayBeTaken, platformName, PS_GLYPH } from "../../lib/psButton";
-import { gamepadsOf } from "../../lib/nativePad";
+import { gamepadsHere } from "../../lib/padUsb";
 import { keyLabel } from "./KeyRemap";
 import { PsButton } from "./PsButton";
 
@@ -144,7 +145,7 @@ function useHomeTip(playing: boolean): [boolean, () => void] {
   useEffect(() => {
     if (!playing || safeGetItem(HOME_TIP_KEY) === "1") return;
     const check = () => {
-      const pads = typeof navigator === "undefined" ? [] : gamepadsOf(navigator);
+      const pads = typeof navigator === "undefined" ? [] : gamepadsHere(navigator);
       const plat = platformName();
       if (pads.some((g) => !!g?.connected && homeMayBeTaken(g.id, plat))) setShow(true);
     };
@@ -185,6 +186,7 @@ import { hostOf } from "../../lib/addr";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { closePip, openPip, pipPadsInBackground, pipSupport } from "./pip";
 import { PictureOffPlaceholder } from "./PictureHere";
+import { CompareBar } from "./CompareBar";
 import { CaptureBarButtons, CaptureOverlay } from "./CaptureControls";
 import { LatencyLine, QualityNotice } from "./NetworkExtras";
 import { sameUserEndMessage, streamErrorFor, streamErrorMessage } from "./streamErrors";
@@ -239,7 +241,8 @@ export function streamErrorHelp(tr: Tr, e: StreamError, linux = isLinuxDesktop()
 export function statsLineValues(stats: StreamStats) {
   return {
     fps: stats.fps,
-    mbps: stats.mbps.toFixed(1),
+    // What arrives, beside what the PS5's encoder aims for at most: a still picture needs far less.
+    mbps: stats.ps5Mbps ? `${stats.mbps.toFixed(1)} / ${stats.ps5Mbps.toFixed(1)}` : stats.mbps.toFixed(1),
     ms: stats.decodeMs === null ? "?" : stats.decodeMs.toFixed(1),
     codec: stats.codec.startsWith("hev") || stats.codec.startsWith("hvc") ? (stats.hdr ? "HEVC HDR" : "HEVC") : "H.264",
     loss: stats.lossPct.toFixed(2),
@@ -281,6 +284,10 @@ function StatsLine({
       )}
       {" · "}
       {tr("rp_stats_audio", { ms: v.audio }, `sound ${v.audio} ms`)}
+      {/* Upscaled: the size it is drawn at, and what that takes the graphics card. */}
+      {(stats.upscale?.how === "smart" || stats.upscale?.how === "fsr") && (
+        <span data-testid="rp-stats-upscale">{` · ${stats.upscale.w}×${stats.upscale.h}${stats.upscale.ms === null ? "" : ` +${stats.upscale.ms.toFixed(1)} ms`}`}</span>
+      )}
       {/* The sound ran dry (each one a short fade out and in): shown once it happened. */}
       {stats.underruns > 0 && (
         <>
@@ -610,7 +617,7 @@ export function StreamPanel({
   const stage = useRef<HTMLDivElement>(null);
   const canvasHost = useRef<HTMLDivElement>(null);
   const hideTimer = useRef(0);
-  const touchFirst = useTouchFirst(prefs.touchControls);
+  const touchFirst = useTouchFirstHere(prefs.touchControls);
   // The console selected in the app is the one this page is about.
   useEffect(() => {
     if (activeId) setProfileId(activeId);
@@ -724,8 +731,9 @@ export function StreamPanel({
   // The phone's motion sensors as the controller's, while it plays and motion controls are on.
   useEffect(() => {
     if (!running || !prefs.motion || !motionAvailable()) return;
-    const stop = startMotion((m) => {
+    const stop = startMotion((m, turns) => {
       rpInput.motion = m;
+      rpInput.motionTurns = turns;
     });
     return () => {
       stop();
@@ -1355,7 +1363,7 @@ export function StreamPanel({
   }
 
   const elsewhereProfile = elsewhere ? profiles.find((p) => p.host === elsewhere) : null;
-  const showBar = !playing || (chrome && !kbm.locked) || settingsOpen || fitOpen || gameOpen;
+  const showBar = !playing || (chrome && !kbm.locked && !kbm.taken) || settingsOpen || fitOpen || gameOpen;
   const muted = prefs.muted || prefs.volume === 0;
   // Full screen on an upright phone: the picture across the top, the controller below it.
   const portraitFull = compact && full && portrait;
@@ -1495,9 +1503,11 @@ export function StreamPanel({
           onContextMenu={running ? (e) => e.preventDefault() : undefined}
           onPointerDown={(e) => {
             // Whether the mouse was captured at each of the last two presses: a double click
-            // whose first press was already captured belongs to the game.
+            // whose first press was already captured belongs to the game. So does one while the
+            // web view has taken the lock and the mouse is still the game's (#1414): it left
+            // full screen in the middle of play.
             firstClickCaptured.current = downCaptured.current;
-            downCaptured.current = isCaptured();
+            downCaptured.current = isCaptured() || kbm.taken;
             onPointer(e, "down");
           }}
           onPointerMove={(e) => onPointer(e, "move")}
@@ -1547,6 +1557,7 @@ export function StreamPanel({
               </Button>
             </div>
           )}
+          {playing && pictureHere && !pip && <CompareBar />}
           {homeTip && !settingsOpen && !pip && (
             <div
               className="absolute bottom-3 left-1/2 z-20 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-2 rounded-2xl bg-black/80 px-3 py-2 text-xs text-white/90"

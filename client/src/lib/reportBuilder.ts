@@ -19,7 +19,11 @@ import { formatBytes, formatBytesDecimal } from "./format";
 import { levelsSummary } from "../state/diagSettings";
 import { invoke } from "./invokeLogged";
 import { collectMedia, collectPayloads, collectRpClientSessions, collectSystem } from "./reportExtras";
+import { collectControllers, controllerLines, type ControllersReport } from "./controllersReport";
+import { deviceVideoLine } from "./androidVideoTools";
+import { rpClientSessions } from "./rpClientSessions";
 import { rpRefusals } from "./rpRefusals";
+import { collectTitleRecords, titleRecordsLine } from "./titleRecords";
 
 export type SourceId =
   | "app_journal"
@@ -34,6 +38,7 @@ export type SourceId =
   | "settings"
   | "system"
   | "media"
+  | "controllers"
   | "payloads";
 export const SOURCE_IDS: readonly SourceId[] = [
   "app_journal",
@@ -48,6 +53,7 @@ export const SOURCE_IDS: readonly SourceId[] = [
   "settings",
   "system",
   "media",
+  "controllers",
   "payloads",
 ];
 
@@ -69,10 +75,12 @@ export function keepNewest(text: string, max: number): { text: string; cut: numb
   return { text: text.slice(start), cut: start };
 }
 
-/** report.md's extra environment lines: the OS as the OS says it, the web view, the log levels. */
+/** report.md's extra environment lines: the OS as the OS says it, the web view, the log levels,
+ *  the controllers and what became of the PS5's controller effects. */
 export function envLines(
   levels: ReturnType<typeof levelsSummary>,
   system: Awaited<ReturnType<typeof collectSystem>> | null,
+  controllers: ControllersReport | null = null,
 ): string[] {
   const out: string[] = [];
   if (system?.os_name || system?.os_version)
@@ -86,6 +94,9 @@ export function envLines(
   out.push(
     `Log levels: ${levels.level}${cats ? ` (${cats})` : ""}${levels.raised && levels.until ? `, raised until ${levels.until}` : ""}`,
   );
+  out.push(...controllerLines(controllers));
+  const device = rpClientSessions().filter((s) => s.device_video).pop();
+  if (device?.device_video) out.push(`Picture drawn by the Android device, last Remote Play session with it${device.ended_at === null ? " (still running)" : ""}: ${deviceVideoLine(device.device_video)}`);
   return out;
 }
 
@@ -214,7 +225,10 @@ report.json       The same, machine-readable, plus engine and console state, and
                   feature was doing: engine.features (Remote Play: the session running and
                   the last one's start, stages and end; Play Together: guests' stages,
                   round trip, skipped pictures; phone controllers and watch party; Go live
-                  destinations as service + host; saved remote connections; the mesh),
+                  destinations as service + host; saved remote connections; the mesh; the
+                  lists of download links (engine.features.archive_links): each list's state,
+                  counts, what it failed with and its last steps, with packages by name
+                  and archives by kind only),
                   ps5.features (Hush, the cheats engine, the console's network shares),
                   diagnostic.app_links (ps5upload:// links).
                   log_levels: the log levels in force (global, per category, a raise and
@@ -224,13 +238,39 @@ report.json       The same, machine-readable, plus engine and console state, and
                   Linux app also media.linux: GStreamer's video decoders with their ranks,
                   whether the graphics card's wins, and which libva was loaded.
                   remote_play_client: the page's last Remote Play sessions (decoder path,
-                  failures with their config, fallbacks); engine.features.remote_play.sessions
+                  failures with their config, fallbacks; device_video: where the Android
+                  device draws the picture itself, with or without the picture tools,
+                  pictures drawn and skipped, ms each, screenshots); engine.features.remote_play.sessions
                   has the engine's side of the same sessions (stages, refusals, the end).
                   remote_play_refusals: each refused start with its code, whether the helper
                   was up, seconds since the console last did not answer, the console's id.
+                  controllers: each controller as the web view's Gamepad API shows it (name
+                  with its vendor and product ids, layout, axes, buttons, vibration actuator
+                  and its effects), which reader the app uses for it, and the ones seen
+                  earlier in this run; whether the web view has WebHID and WebUSB;
+                  ps5_feedback: per Remote Play session, how many rumble levels, trigger
+                  effects, haptics frames and light-bar colours the PS5 sent and where each
+                  went (a DualSense over HID, the Gamepad API's vibration, nowhere);
+                  desktop_app: the Sony controllers the desktop app's own reader sees (ids,
+                  USB or Bluetooth) and whether effects reach one; android_app: the Android
+                  app's inventory (every input device with its ids, sources, axes and
+                  gamepad keys, vibrators, lights and sensors; the device's vibrator; sound
+                  outputs; USB devices by id; what an app may see of /dev/hidraw, /dev/uhid
+                  and /dev/input; the build's manufacturer, model, device and features).
+                  Never a serial number, a Bluetooth address or an account.
                   engine.features.host: the engine's computer, with its network interfaces
-                  by kind and MTU. payloads: what runs on the console as a payload and what
+                  by kind and MTU. engine.features.saves: the last restore of a save backup
+                  (which way it went, the PS5's firmware and the backup's, how it ended) and
+                  the last check before a reset (counts only). payloads: what runs on the console as a payload and what
                   Payload Manager stores, with versions.
+                  engine.features.play_sessions: per PS5, how many of its finished game
+                  sessions the app keeps for the play time card, the first and last day, how
+                  many games and users they name, how many had a day that could not be read,
+                  and the firmware. Numbers and two days: no game, no user, no session.
+                  title_records: for the title ID named in the report, or the game whose
+                  uninstall failed last: its rows in the PS5's app.db and appinfo.db and the
+                  rows that name no title (ids and states only, no names, paths or accounts),
+                  and what the PS5's uninstall answered.
 drives.txt        Each drive's numbers as the PS5 helper reads them, in bytes (and in GiB and
                   GB): total, free (what a writer can take), what an upload may use, what is
                   likely to fit; and for internal storage what the PS5 holds back. For telling
@@ -247,7 +287,8 @@ Addresses, MAC addresses, home folders and serials are replaced when redaction i
 (<ip-1> is the same console in every file); pairing keys, pairing PINs and tokens are always
 removed.
 Feature states are counts and names only: never stream keys or URLs, invite keys or codes,
-resume tokens, phone link keys, passcodes, share passwords or user names.
+resume tokens, phone link keys, passcodes, share or archive passwords, download links or user
+names.
 `;
 
 /** One number in bytes, then as the app shows it (GiB) and as the PS5's Storage screen does (GB). */
@@ -421,10 +462,16 @@ export async function buildReport(o: BuildOptions): Promise<BuiltReport> {
   // Where the app runs, what it can decode, what the console has loaded.
   const system = want("system") ? await run("system", TIMEOUTS.probe, () => collectSystem()) : null;
   const media = want("media") ? await run("media", TIMEOUTS.probe, () => collectMedia()) : null;
+  // The controllers as this device shows them, and what became of the PS5's controller effects.
+  const controllers = want("controllers") ? await run("controllers", TIMEOUTS.probe, () => collectControllers()) : null;
   const payloads =
     want("payloads") && o.consoles[0]
       ? await run("payloads", TIMEOUTS.engine, () => collectPayloads(o.consoles[0]))
       : null;
+
+  // A game that would not be removed: what the PS5's databases say of it (#1368).
+  const titleRecords =
+    want("console_logs") && o.consoles[0] ? await collectTitleRecords(o.consoles[0], o.form, TIMEOUTS.probe) : null;
 
   // Every log is capped, the newest part kept; what was cut is said in MISSING.txt.
   const truncated: string[] = [];
@@ -457,18 +504,20 @@ export async function buildReport(o: BuildOptions): Promise<BuiltReport> {
     log_levels: levelsSummary(),
     system,
     media,
+    controllers,
     remote_play_client: collectRpClientSessions(),
     // Each refused start: the code, the helper, seconds since the console last did not answer,
     // the saved console's id (#1016).
     remote_play_refusals: rpRefusals(),
     payloads,
+    title_records: titleRecords,
     diagnostic,
     engine,
     ps5,
   };
   entries.unshift(
     { path: "README.txt", text: README },
-    { path: "report.md", text: reportMarkdown(o.form, problemLines, envLines(manifest.log_levels, system)) },
+    { path: "report.md", text: reportMarkdown(o.form, problemLines, [...envLines(manifest.log_levels, system, controllers), ...titleRecordsLine(titleRecords)]) },
     { path: "report.json", text: JSON.stringify(manifest, null, 2) },
   );
   const missingLines = [

@@ -704,6 +704,12 @@ fn link_target_refused(addr: std::net::SocketAddr) -> bool {
     }
 }
 
+/// Whether a request to `uri` goes through the configured proxy. A host in NO_PROXY is connected to
+/// directly though a proxy is set, so a check of the addresses must not be left out for it.
+pub(crate) fn goes_through_proxy(config: &ureq::config::Config, uri: &ureq::http::Uri) -> bool {
+    config.proxy().is_some_and(|p| !p.is_no_proxy(uri))
+}
+
 /// Name resolution that drops refused addresses. At this level it covers every hop of a redirect
 /// and a name that resolves differently the second time, which a check of the URL up front cannot.
 #[derive(Debug)]
@@ -720,8 +726,8 @@ impl ureq::unversioned::resolver::Resolver for GuardedResolver {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let found = self.inner.resolve(uri, config, timeout)?;
-        // Through a proxy this is the proxy's own address, which the operator chose.
-        if config.proxy().is_some() {
+        // Through a proxy it is the proxy that connects, which the operator chose.
+        if goes_through_proxy(config, uri) {
             return Ok(found);
         }
         let mut kept = self.empty();
@@ -757,7 +763,11 @@ fn unreachable_message(e: &ureq::Error) -> String {
         ureq::Error::TooManyRedirects => format!(
             "the link redirects more than {LINK_MAX_REDIRECTS} times without reaching a file"
         ),
-        e => format!("could not reach the package URL: {e}"),
+        // It can quote where a redirect led, with the key of a signed link.
+        e => {
+            ps5upload_core::secret_text::log_line(&format!("could not reach the package URL: {e}"))
+                .into_owned()
+        }
     }
 }
 
@@ -1262,7 +1272,31 @@ impl RemoteSource {
         }
     }
 
-    /// Fetch one aligned window as `parallelism` contiguous pieces at once.
+    /// Read `[start, end]` inclusive and nothing around it, past the windows: for the few bytes
+    /// a check compares, and for the rest of a window whose start is on the disk already.
+    pub fn read_only(&self, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+        if self.origin_changed() {
+            return Err(std::io::Error::other(ORIGIN_CHANGED));
+        }
+        if start >= self.total_size || end < start {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "range {start}-{end} is outside the remote package (size {})",
+                    self.total_size
+                ),
+            ));
+        }
+        let end = end.min(self.total_size - 1);
+        self.fetch_span(start, end - start + 1)
+    }
+
+    /// Where the window that `offset` is in ends (past its last byte).
+    pub fn window_end(&self, offset: u64) -> u64 {
+        ((offset / self.window_bytes + 1) * self.window_bytes).min(self.total_size)
+    }
+
+    /// Fetch one aligned window.
     fn fetch_window(&self, idx: u64) -> std::io::Result<Vec<u8>> {
         let w_start = idx * self.window_bytes;
         if w_start >= self.total_size {
@@ -1271,7 +1305,12 @@ impl RemoteSource {
                 format!("remote window {idx} starts past the end of the package"),
             ));
         }
-        let w_len = self.window_bytes.min(self.total_size - w_start);
+        self.fetch_span(w_start, self.window_bytes.min(self.total_size - w_start))
+    }
+
+    /// Fetch `w_len` bytes at `w_start` (inside the file) as `parallelism` contiguous pieces at
+    /// once.
+    fn fetch_span(&self, w_start: u64, w_len: u64) -> std::io::Result<Vec<u8>> {
         // Cut the window into many small chunks and let `parallelism` workers
         // PULL from a shared queue, rather than giving each worker one fixed
         // piece and waiting for all of them.
@@ -1457,7 +1496,7 @@ impl RemoteSource {
         let rotations: u32 = stats.iter().map(|p| p.rotations).sum();
         crate::log_info!(
             "url-install origin fetch: window={} bytes={} conns={} chunks={} took_ms={} rate={:.1} MB/s overlap={:.1}x conn_ms={}..{} per_conn_kBps={}..{} ttfb_max_ms={} attempts={} stalls={} short_reads={} backoff_ms={} rate_limited={} rotations={}",
-            idx,
+            w_start / self.window_bytes,
             w_len,
             workers,
             chunks.len(),
@@ -1476,7 +1515,10 @@ impl RemoteSource {
             rate_limited,
             rotations,
         );
-        self.adapt_parallelism(mbps, rate_limited, stalls, chunks.len());
+        // A few bytes say nothing about how fast the origin can be.
+        if chunks.len() > 1 {
+            self.adapt_parallelism(mbps, rate_limited, stalls, chunks.len());
+        }
         Ok(buf)
     }
 
@@ -1984,7 +2026,7 @@ impl RemoteSource {
 /// The host of `url` for a log line, and nothing else of it: not the `user:password@` before
 /// it, nor a path or query (a link with no path kept its `?token=…` when the host was cut out
 /// of the text by hand).
-fn log_host(url: &str) -> String {
+pub(crate) fn log_host(url: &str) -> String {
     url.parse::<axum::http::Uri>()
         .ok()
         .and_then(|u| u.host().map(str::to_string))
@@ -3094,6 +3136,45 @@ pub(crate) mod origin_tests {
         addr.port() == REFUSED_PORT.load(Ordering::SeqCst)
     }
 
+    /// A proxy is set, but the host is in NO_PROXY: ureq connects to it directly.
+    #[test]
+    fn a_guarded_fetch_refuses_a_host_that_goes_around_the_proxy() {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let hit = reached.clone();
+        let inner = spawn_scripted_origin(move |_| {
+            hit.fetch_add(1, Ordering::SeqCst);
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        });
+        let agent = |no_proxy: &str| {
+            let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+                .host("192.0.2.1")
+                .port(9)
+                .no_proxy(no_proxy)
+                .build()
+                .unwrap();
+            ureq::Agent::with_parts(
+                ureq::Agent::config_builder()
+                    .proxy(Some(proxy))
+                    .timeout_global(Some(Duration::from_millis(500)))
+                    .build(),
+                ureq::unversioned::transport::DefaultConnector::default(),
+                GuardedResolver {
+                    inner: Default::default(),
+                    refused: link_target_refused,
+                },
+            )
+        };
+        let err = agent("127.0.0.1")
+            .get(format!("http://{inner}/secret"))
+            .call()
+            .expect_err("this computer is refused");
+        assert!(err.to_string().contains("open to the network"), "{err}");
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "nothing reached it");
+        let uri: ureq::http::Uri = format!("http://{inner}/x").parse().unwrap();
+        assert!(!goes_through_proxy(agent("127.0.0.1").config(), &uri));
+        assert!(goes_through_proxy(agent("other.lan").config(), &uri));
+    }
+
     /// Checked at connect time, so a redirect to a refused address is stopped as well (and the
     /// link it came from need not look like anything).
     #[test]
@@ -3256,6 +3337,8 @@ pub(crate) mod origin_tests {
     pub(crate) struct Origin {
         pub(crate) addr: std::net::SocketAddr,
         requests: Arc<AtomicUsize>,
+        /// The ranges asked for, first and last byte.
+        pub(crate) ranges: Arc<Mutex<Vec<(usize, usize)>>>,
         /// Answer the first N range requests with a truncated body to prove
         /// the resume path, then behave normally.
         _shutdown: Arc<AtomicUsize>,
@@ -3273,20 +3356,31 @@ pub(crate) mod origin_tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicUsize::new(0));
         let counter = requests.clone();
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let asked = ranges.clone();
         let data = Arc::new(data);
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { break };
                 let data = data.clone();
                 let counter = counter.clone();
+                let asked = asked.clone();
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, &data, &counter, truncate_first, ignore_ranges);
+                    let _ = serve_one(
+                        stream,
+                        &data,
+                        &counter,
+                        &asked,
+                        truncate_first,
+                        ignore_ranges,
+                    );
                 });
             }
         });
         Origin {
             addr,
             requests,
+            ranges,
             _shutdown: shutdown,
         }
     }
@@ -3295,6 +3389,7 @@ pub(crate) mod origin_tests {
         mut stream: TcpStream,
         data: &[u8],
         counter: &AtomicUsize,
+        asked: &Mutex<Vec<(usize, usize)>>,
         truncate_first: usize,
         ignore_ranges: bool,
     ) -> std::io::Result<()> {
@@ -3322,6 +3417,9 @@ pub(crate) mod origin_tests {
         }
 
         let n = counter.fetch_add(1, Ordering::SeqCst);
+        if let Some(range) = range {
+            asked.lock().unwrap().push(range);
+        }
         match range {
             Some((start, end)) if !ignore_ranges => {
                 let full = &data[start..=end];
@@ -3412,7 +3510,14 @@ pub(crate) mod origin_tests {
                         peak.fetch_max(n, Ordering::SeqCst);
                         // Hold the request open so genuine overlap is visible.
                         std::thread::sleep(hold);
-                        let _ = serve_one(stream, &data, &Arc::new(AtomicUsize::new(0)), 0, false);
+                        let _ = serve_one(
+                            stream,
+                            &data,
+                            &AtomicUsize::new(0),
+                            &Mutex::default(),
+                            0,
+                            false,
+                        );
                         live.fetch_sub(1, Ordering::SeqCst);
                     });
                 }

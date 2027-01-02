@@ -48,8 +48,12 @@ import ConvertDialog from "./ConvertDialog";
 import { convertTargets } from "./convertTargets";
 import { partMissingText } from "./partMissing";
 import { useBackupFolder } from "./useBackupFolder";
+import { useBackUpAsking, waitsText } from "./whileRunning";
 import { canCopyToOtherUser, copyTargets, localUserCount } from "./copyTargets";
 import { saveImagesOf } from "./saveImages";
+import type { LooseFound, LoosePick, LooseWhere } from "./LooseSaveFiles";
+import { looseSearchRoot } from "./looseSaves";
+import { openableCopyOf, openableMissing } from "./openableCopy";
 import { saveFile } from "../../lib/rpCapture";
 import { openInFileSystem } from "../../state/fsNavigation";
 import {
@@ -75,6 +79,7 @@ import {
   defaultUserFilter,
   filterSaves,
   latestUsbBackup,
+  holdsBackupZip,
   listUsbBackups,
   newSavePath,
   saveOwners,
@@ -238,10 +243,13 @@ export default function SavesScreen() {
   }, []);
   // What each Back up now still open on the engine is doing, by game and user (#1039).
   const [nowSteps, setNowSteps] = useState<Map<string, NowStep>>(() => new Map());
+  // The saves backed up once their game is closed, by console, game and user.
+  const [waiting, setWaiting] = useState<Set<string>>(() => new Set());
   const loadLatest = useCallback(async () => {
     try {
-      const { latest: list, busy } = await saveBackupApi.latest();
+      const { latest: list, busy, waiting: waits } = await saveBackupApi.latest();
       setLatestList(list);
+      setWaiting(new Set(waits.map((w) => `${w.addr} ${backupKey(w.title_id, w.user_id)}`)));
       setNowSteps(new Map(busy.map((s) => [backupKey(s.title_id, s.user_id), s])));
       setLatestAt(Date.now());
     } catch {
@@ -259,6 +267,12 @@ export default function SavesScreen() {
     const t = window.setInterval(() => void loadLatest(), 2000);
     return () => window.clearInterval(t);
   }, [backingUpAny, loadLatest]);
+  const waitingAny = waiting.size > 0;
+  useEffect(() => {
+    if (!waitingAny) return;
+    const t = window.setInterval(() => void loadLatest(), 30_000);
+    return () => window.clearInterval(t);
+  }, [waitingAny, loadLatest]);
   const [howHidden, setHowHidden] = useState(() => {
     try {
       return window.localStorage.getItem(HOW_KEY) === "1";
@@ -376,18 +390,35 @@ export default function SavesScreen() {
   // Back up now: this user's save of the game, every part of it, into the backup folder (asked for
   // first when there is no place for backups yet).
   const { ensureFolder, folderDialog } = useBackupFolder();
+  const { backUp: backUpAsking, dialog: runningDialog } = useBackUpAsking();
   const handleBackUpNow = async (entry: SaveEntry) => {
     if (!host?.trim() || !(await ensureFolder())) return;
     setBackingUp((p) => new Set(p).add(entry.path));
     try {
-      await saveBackupApi.now({ addr: consoleAddr(host.trim()), title_id: entry.title_id, user_id: entry.user_id >>> 0 });
+      const addr = consoleAddr(host.trim());
+      const done = await backUpAsking(
+        () => gameNameOf(entry.title_id),
+        (while_running) =>
+          saveBackupApi.now({ addr, title_id: entry.title_id, user_id: entry.user_id >>> 0, while_running }),
+      );
+      if (!done) return;
       const game = await gameNameOf(entry.title_id);
+      if (done.queued) {
+        pushNotification("info", game, { body: waitsText(tr) });
+        void loadLatest();
+        return;
+      }
       pushNotification("success", tr("saves_backed_up", { game }, "{game} is backed up"), {
-        body: tr(
-          "saves_backed_up_body",
-          undefined,
-          "To put it back later, press Restore… on the save and pick this backup.",
-        ),
+        body: [
+          tr(
+            "saves_backed_up_body",
+            undefined,
+            "To put it back later, press Restore… on the save and pick this backup.",
+          ),
+          openableMissing(done.openable, tr),
+        ]
+          .filter(Boolean)
+          .join(" "),
       });
       void loadLatest();
     } catch (e) {
@@ -776,7 +807,7 @@ export default function SavesScreen() {
       // savemgr's view of the save and the cross-tool resigner format.
       await saveArchiveBackupFinalize(tempDir, entry.title_id);
       // 4) Zip the cleaned `<scratch>/<title_id>/` → user-picked .zip.
-      const note = await saveBackupApi.note(hostOf(host.trim()), entry.user_id >>> 0);
+      const note = await saveBackupApi.note(hostOf(host.trim()), entry.user_id >>> 0, entry.title_id);
       const savedTo = await saveArchiveZip(tempDir, entry.title_id, destZip ?? "", destZipName, note);
       pushNotification(
         "success",
@@ -932,6 +963,9 @@ export default function SavesScreen() {
       // 1) Scratch dir + pull the PS5 save folder, same as handleDownload.
       task = beginTask({ kind: "save-backup", origin: "saves", label: tr("saves_task_backup_usb", { id: entry.title_id }, "Save backup {id} to USB"), consoleId: backupHost });
       tempDir = await saveArchiveMakeTemp(entry.title_id);
+      // The backup's note, asked before the save is read: it says what the save is now, so one
+      // written to while it is copied shows as changed in "Before you reset this PS5".
+      const note = await saveBackupApi.note(hostOf(backupHost), entry.user_id >>> 0, entry.title_id, entry.path);
       const jobId = await startTransferDownload(entry.path, tempDir, addr, "folder");
       await waitForJob(jobId);
       // 2) Format-aware cleanup (strip sdimg_ prefix, drop emulator
@@ -941,7 +975,6 @@ export default function SavesScreen() {
       // the zip never needs to leave the temp dir before it's uploaded).
       const zipName = `${entry.title_id}.zip`;
       const hostZip = `${tempDir}/${zipName}`;
-      const note = await saveBackupApi.note(hostOf(backupHost), entry.user_id >>> 0);
       await saveArchiveZip(tempDir, entry.title_id, hostZip, zipName, note);
       // 4) Size the zip (via the scratch dir listing) and confirm the USB
       // target has room for it. Best-effort: an unreadable size or an
@@ -973,10 +1006,18 @@ export default function SavesScreen() {
       const jobId2 = await startTransferFile(hostZip, remoteZip, addr, null);
       await waitForJob(jobId2);
       usbBackedUp(backupHost, entry);
+      // The backup is there: whatever comes of the copy for other PS5s never fails it.
+      const openable = await saveBackupApi
+        .openableBeside({ addr: hostOf(backupHost), folder: entry.path, backup: remoteZip, note })
+        .catch((e) => ({ made: false, why: humanizeCaught(e) }));
       pushNotification(
         "success",
         withConsolePrefix(backupHost, tr("saves_notif_backed_up_usb", { id: entry.title_id }, "Backed up {id} to USB")),
-        { body: tr("saves_notif_saved_to", { path: remoteZip }, "Saved to {path}") },
+        {
+          body: [tr("saves_notif_saved_to", { path: remoteZip }, "Saved to {path}"), openableMissing(openable, tr)]
+            .filter(Boolean)
+            .join(". "),
+        },
       );
     } catch (e) {
       task?.fail(e);
@@ -1014,17 +1055,17 @@ export default function SavesScreen() {
     const onlyUser = (allSaves ?? [])
       .filter((s) => s.title_id === entry.title_id)
       .every((s) => userHex(s.user_id) === userHex(entry.user_id));
+    // No folder: no backup. Any other failure is not a fact about the backups.
+    const list = (rel: string) =>
+      fsListDir(addr, rel ? `${titleDir}/${rel}` : titleDir).catch((e) => {
+        if (isPathMissingError(e)) return [];
+        throw e;
+      });
     return latestUsbBackup(
-      async (rel) => {
-        // No folder: no backup. Any other failure is not a fact about the backups.
-        const list = await fsListDir(addr, rel ? `${titleDir}/${rel}` : titleDir).catch((e) => {
-          if (isPathMissingError(e)) return [];
-          throw e;
-        });
-        return list.filter((e) => e.kind === "dir").map((e) => e.name);
-      },
+      async (rel) => (await list(rel)).filter((e) => e.kind === "dir").map((e) => e.name),
       entry.user_id,
       onlyUser,
+      async (rel) => holdsBackupZip(await list(rel), entry.title_id),
     );
   }
 
@@ -1117,6 +1158,7 @@ export default function SavesScreen() {
         zip: `${tempDir}/${zipName}`,
         save_path: entry.path,
         user_id: entry.user_id >>> 0,
+        openable: openableCopyOf(remoteZip),
       });
       pushNotification(
         "success",
@@ -1159,6 +1201,14 @@ export default function SavesScreen() {
     [host],
   );
 
+  /** Whether `b` holds a save. Asked of the one that was picked: the list of folders does not say,
+   *  and asking for every backup on the drive would take a request each. */
+  async function usbBackupIsWhole(b: UsbBackup): Promise<boolean> {
+    if (!host?.trim()) return true;
+    const folder = `${getSavePath()}/${b.titleId}/${b.rel}`;
+    return holdsBackupZip(await fsListDir(consoleAddr(host.trim()), folder), b.titleId);
+  }
+
   /**
    * Restore from a USB backup: puts `b` into `t`'s save of the game, or makes it their save when
    * they have none. The zip is copied to this computer and handed to the engine, which backs up
@@ -1191,6 +1241,7 @@ export default function SavesScreen() {
         zip: `${tempDir}/${zipName}`,
         save_path: savePath,
         user_id: t.uid >>> 0,
+        openable: openableCopyOf(remoteZip),
         ...(b.ownerHex ? { from_user: parseInt(b.ownerHex, 16) >>> 0 } : {}),
       });
       pushNotification(
@@ -1204,6 +1255,53 @@ export default function SavesScreen() {
     } finally {
       task.done();
       if (tempDir) await saveArchiveCleanupTemp(tempDir).catch(() => {});
+      markBusy(savePath, false);
+    }
+  }
+
+  /** Save files that are in no backup, on the drive of the save path or in a folder picked on
+   *  this computer. */
+  async function findLooseSaves(where: LooseWhere): Promise<LooseFound | null> {
+    if (!host?.trim()) throw new Error(tr("saves_usb_restore_no_console", undefined, "No PS5 is selected."));
+    const path =
+      where === "drive" ? looseSearchRoot(getSavePath()) : await pickPath({ purpose: "saves", mode: "folder" });
+    if (!path) return null;
+    const r = await saveBackupApi.loose({ addr: hostOf(host.trim()), path, on_console: where === "drive" });
+    return { where, path, ...r };
+  }
+
+  /** Puts save files into `t`'s save: the engine opens them on the PS5 first, away from the saves,
+   *  and backs up the save there now before anything of it changes. */
+  async function restoreLooseSave(p: LoosePick, t: UsbRestoreTarget): Promise<void> {
+    if (!host?.trim()) throw new Error(tr("saves_usb_restore_no_console", undefined, "No PS5 is selected."));
+    const restoreHost = host.trim();
+    const savePath = t.save?.path ?? newSavePath(t.uid, p.titleId);
+    markBusy(savePath, true);
+    const task = beginTask({
+      kind: "save-restore",
+      origin: "saves",
+      label: tr("saves_task_restore", { id: p.titleId }, "Save restore {id}"),
+      consoleId: restoreHost,
+    });
+    try {
+      const done = await saveBackupApi.looseRestore({
+        addr: hostOf(restoreHost),
+        path: p.file.path,
+        on_console: p.where === "drive",
+        title_id: p.titleId,
+        to_user: t.uid >>> 0,
+      });
+      // The game the save files themselves name, when they name one.
+      pushNotification(
+        "success",
+        withConsolePrefix(restoreHost, tr("saves_notif_restored", { id: p.titleId }, "Restored {id}")),
+        done.game?.name ? { body: done.game.name } : undefined,
+      );
+    } catch (e) {
+      task.fail(e);
+      throw e;
+    } finally {
+      task.done();
       markBusy(savePath, false);
     }
   }
@@ -1355,6 +1453,7 @@ export default function SavesScreen() {
     <div className="app-page">
       {confirmDialogNode}
       {folderDialog}
+      {runningDialog}
       {progressOf && (
         <BackupProgressModal which={progressOf} open onClose={() => setProgressOf(null)} owners={owners} />
       )}
@@ -1644,7 +1743,11 @@ export default function SavesScreen() {
               saves={allSaves ?? []}
               gameName={(id) => saveGameName(id, names) ?? id}
               load={loadUsbBackups}
+              isWhole={usbBackupIsWhole}
               restore={restoreUsbBackup}
+              gameIds={(installedTitles ?? []).map((t) => t.titleId)}
+              findLoose={findLooseSaves}
+              restoreLoose={restoreLooseSave}
               onShowAll={() => setUsbPicker({})}
               onClose={() => setUsbPicker(null)}
               onDone={() => void refresh()}
@@ -1930,6 +2033,11 @@ export default function SavesScreen() {
                       </>
                     )}
                   </div>
+                  {!backingUp.has(e.path) && waiting.has(`${consoleAddr(host ?? "")} ${backupKey(e.title_id, e.user_id)}`) && (
+                    <div className="mt-0.5 text-xs text-[var(--color-muted)]" data-testid="save-waits-for-close">
+                      {waitsText(tr)}
+                    </div>
+                  )}
                   {backingUp.has(e.path) && (
                     <BackupWaiting step={nowSteps.get(backupKey(e.title_id, e.user_id))} />
                   )}

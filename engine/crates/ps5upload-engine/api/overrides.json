@@ -63,6 +63,7 @@
   "/api/ps5/console-library": "games",
   "/api/ps5/disk-usage": "console-files",
   "/api/ps5/dump": "games",
+  "/api/ps5/dumps": "games",
   "/api/ps5/elfldr": "consoles",
   "/api/ps5/fan-boost": "hardware",
   "/api/ps5/files": "console-files",
@@ -127,6 +128,9 @@
   },
   "DELETE /api/remote/connections/{id}": {
    "summary": "Forget a saved server"
+  },
+  "DELETE /api/remote/connections/{id}/sign-in": {
+   "summary": "Stop signing in to a cloud drive"
   },
   "DELETE /api/stream/destinations/{id}": {
    "summary": "Remove a Go live destination"
@@ -298,6 +302,9 @@
   },
   "GET /api/profile/info": {
    "summary": "A console's users"
+  },
+  "GET /api/ps5/dumps": {
+   "summary": "The dumps that run, and how the last ones ended"
   },
   "GET /api/ps5/activity/db-query": {
    "summary": "Play activity read from the console's database"
@@ -536,14 +543,26 @@
   "GET /api/ps5/vinput/caps": {
    "summary": "What virtual keyboard and mouse the helper offers"
   },
+  "GET /api/ps5/vinput/text": {
+   "summary": "How far typing a line on the PS5 is"
+  },
+  "GET /api/ps5/vinput/text/setup": {
+   "summary": "Whether a line can be typed on the PS5, and with which keyboard types"
+  },
   "GET /api/queue/{id}": {
    "summary": "One item of the queue"
+  },
+  "GET /api/remote/cloud": {
+   "summary": "The cloud drives this version offers, and what each needs"
   },
   "GET /api/remote/connections": {
    "summary": "Saved network servers"
   },
   "GET /api/remote/connections/{id}/shares": {
    "summary": "A saved server's shares"
+  },
+  "GET /api/remote/connections/{id}/sign-in": {
+   "summary": "How a cloud drive's sign-in is going"
   },
   "GET /api/save-backup": {
    "summary": "Save backup settings and status"
@@ -743,7 +762,95 @@
    "summary": "Cancel an operation, job or install, where the route can"
   },
   "POST /api/payload/send": {
-   "summary": "Send payload bytes (the request body) to a console"
+   "requestBody": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "properties": {
+        "app_version": {
+         "description": "Helper sends only: the caller's app version.",
+         "type": "string"
+        },
+        "bundled": {
+         "description": "Send the helper this engine carries.",
+         "type": "boolean"
+        },
+        "confirm_friends": {
+         "description": "Replace the helper even though friends are playing through Play Together.",
+         "type": "boolean"
+        },
+        "console_path": {
+         "description": "A .elf or .bin file on the PS5.",
+         "type": "string"
+        },
+        "force": {
+         "description": "Helper sends only: go ahead where a person may say so.",
+         "type": "boolean"
+        },
+        "host": {
+         "description": "The console's address.",
+         "type": "string",
+         "x-aliases": [
+          "console",
+          "addr"
+         ]
+        },
+        "mode": {
+         "description": "`auto` for a send nobody pressed a button for.",
+         "enum": [
+          "auto",
+          "explicit"
+         ],
+         "type": "string"
+        },
+        "only_if_running": {
+         "description": "With `wait_for_install`: send only when this title (`PPSA01234`) is the running game then.",
+         "type": "string"
+        },
+        "path": {
+         "description": "A file on the engine's computer.",
+         "type": "string"
+        },
+        "payload_id": {
+         "description": "A payload of the library, by its local copy.",
+         "type": "string"
+        },
+        "port": {
+         "default": 9021,
+         "maximum": 65535,
+         "minimum": 1,
+         "type": "integer"
+        },
+        "release": {
+         "description": "With `payload_id`: only this version of the local copy.",
+         "type": "string"
+        },
+        "replace": {
+         "description": "Helper sends only: with `mode` `auto`, replace a helper that answers.",
+         "type": "boolean"
+        },
+        "wait_for_install": {
+         "description": "Wait until no install of this engine runs on the console, then send once: 202 with a `job_id`. May stand in the query instead, as `wait_s` and `only_if_running` may; 400 when the two differ.",
+         "type": "boolean"
+        },
+        "wait_s": {
+         "default": 3600,
+         "description": "With `wait_for_install`: give up after this many seconds.",
+         "maximum": 43200,
+         "minimum": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "host"
+       ],
+       "type": "object"
+      }
+     }
+    },
+    "description": "The payload's bytes, with `host` in the query, or JSON that names one of `path`, `payload_id`, `console_path` or `bundled`."
+   },
+   "summary": "Send a payload to a console"
   },
   "POST /api/payload/send-check": {
    "summary": "Check that a console can take a payload before sending it"
@@ -807,6 +914,9 @@
   },
   "POST /api/ps5/cheats/delete": {
    "summary": "Delete a title's cheats"
+  },
+  "POST /api/ps5/cheats/delete-file": {
+   "summary": "Remove one of a title's cheat files"
   },
   "POST /api/ps5/cheats/engine-set": {
    "summary": "Turn the cheat engine on or off, or allow cheats that change program code"
@@ -1121,6 +1231,9 @@
   "POST /api/ps5/vinput/report": {
    "summary": "Send raw virtual input reports"
   },
+  "POST /api/ps5/vinput/text": {
+   "summary": "Type a line into the text field open on the PS5"
+  },
   "POST /api/queue": {
    "x-ps5upload": {
     "console": {
@@ -1139,6 +1252,15 @@
   },
   "POST /api/remote/connections/{id}/host-key": {
    "summary": "Trust a server's host key"
+  },
+  "POST /api/remote/connections/{id}/sign-in": {
+   "summary": "Start signing in to a cloud drive"
+  },
+  "POST /api/remote/connections/{id}/sign-in/finish": {
+   "summary": "Finish a cloud drive's sign-in with a pasted address or code"
+  },
+  "POST /api/remote/connections/{id}/sign-out": {
+   "summary": "Sign out of a cloud drive"
   },
   "POST /api/remote/connections/{id}/test": {
    "summary": "Test a saved server"
@@ -1284,7 +1406,7 @@
    "summary": "How the engine reaches one console now: on the home network, or through Tailscale direct or relayed"
   },
   "POST /api/console-backup/backup": {
-   "summary": "Back up the chosen parts of a console (saves, captures, payload settings, homebrew) into a folder on this computer"
+   "summary": "Back up the chosen parts of a console (saves, trophies, captures, payload settings, homebrew) into a folder on this computer"
   },
   "POST /api/console-backup/restore": {
    "summary": "Put a console backup from this computer back onto a console"
@@ -1303,6 +1425,18 @@
   },
   "GET /api/save-backup/console/list": {
    "summary": "One game's save backups on the console's chosen drives"
+  },
+  "POST /api/save-backup/loose": {
+   "summary": "Find PS5 save files (sdimg_…) that are in no backup, on a PS5 drive or this computer"
+  },
+  "POST /api/save-backup/loose/restore": {
+   "summary": "Put loose PS5 save files into a user's save of a game"
+  },
+  "POST /api/save-backup/reset-check": {
+   "summary": "Which saves a reset of the PS5 would lose, and which have no copy for other PS5s"
+  },
+  "POST /api/save-backup/openable": {
+   "summary": "Put a copy for other PS5s beside a backup on a PS5 drive"
   },
   "POST /api/save-backup/export": {
    "summary": "Save a save backup as a file for a friend or another PS5"

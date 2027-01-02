@@ -15,6 +15,8 @@
 //!   pad_dualsense — its adaptive triggers, rumble and light bar (written by pad_touchpad's reader)
 //!   pad_haptics — its haptics, played on its USB audio device
 //!   pad_native  — controllers read natively on Linux, where WebKitGTK may see none
+//!   pad_usb     — a DualSense on a USB cable in the Android app (pad_usbfs: the kernel's calls)
+//!   pad_report  — what the app's own controller path sees, for a bug report
 //!   user_config — ~/.ps5upload/settings.json read/write
 //!   companions  — TCP probe of known scene-tool ports
 //!   title_meta  — HTML scrape of public title-info site (cover art)
@@ -43,7 +45,11 @@ pub mod local_fs;
 pub mod pad_dualsense;
 pub mod pad_haptics;
 pub mod pad_native;
+pub mod pad_report;
 pub mod pad_touchpad;
+pub mod pad_usb;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod pad_usbfs;
 pub mod payloads;
 pub mod persistence;
 pub mod probes;
@@ -134,6 +140,7 @@ pub use local_fs::*;
 pub use pad_dualsense::*;
 pub use pad_haptics::*;
 pub use pad_native::*;
+pub use pad_report::*;
 pub use pad_touchpad::*;
 pub use payloads::*;
 pub use persistence::*;

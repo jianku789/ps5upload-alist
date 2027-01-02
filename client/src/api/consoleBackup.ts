@@ -3,7 +3,7 @@
 import { getEngineUrl } from "../state/engine";
 import { engineFetch } from "../lib/engineFetch";
 
-export type BackupGroupId = "saves" | "captures" | "settings" | "homebrew" | "other";
+export type BackupGroupId = "saves" | "trophies" | "captures" | "settings" | "homebrew" | "other";
 
 export interface BackupGroup {
   id: BackupGroupId;
@@ -19,6 +19,8 @@ export interface BackupOutcome {
   item: string;
   result: "done" | "failed" | "needs_save";
   detail?: string;
+  /** A save that was backed up, but why without a copy for other PS5s. */
+  no_openable?: string;
 }
 
 export interface BackupStatus {
@@ -77,11 +79,16 @@ export const consoleBackupApi = {
   cancel: () => call<{ ok: boolean }>("/cancel", {}),
 };
 
-/** What's in a backup the restore can offer: groups with something in them. */
+/** What's in a backup the restore can offer: groups with something in them. Trophies are only
+ *  kept so far: the engine doesn't put them back (`hasTrophies` says they are there). */
 export function groupsInBackup(m: BackupManifest): BackupGroupId[] {
-  const ids = m.groups.filter((g) => g.folders.length > 0).map((g) => g.id);
+  const ids = m.groups.filter((g) => g.folders.length > 0 && g.id !== "trophies").map((g) => g.id);
   if (m.saves.length > 0) ids.unshift("saves");
   return ids;
+}
+
+export function hasTrophies(m: BackupManifest): boolean {
+  return m.groups.some((g) => g.id === "trophies" && g.folders.length > 0);
 }
 
 /** The users a backup's saves belong to. */

@@ -13,14 +13,15 @@
 // pad the app holds open. A stream started without DualSense mode does the same (`PadRumble`),
 // so a DualSense found only after the start still vibrates; its triggers and haptics need a new
 // start. The console's light-bar colour goes to the pad over HID in every desktop stream
-// (`PadLight`, #1013). Browsers and the phone apps never start DualSense mode: nothing changes
-// for them.
+// (`PadLight`, #1013). Browsers never start DualSense mode. The Android app does only with a
+// DualSense on a USB cable and its own setting on (lib/padUsb.ts, #1435); haptics are rumble there,
+// except on a PlayStation Portal's own controller with the switch for fine vibration on.
 
 import { invoke as rawInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { invoke } from "./invokeLogged";
-import { isMobile } from "./platform";
+import { isAndroid, isMobile } from "./platform";
 import { isTauriEnv, safeUnlisten } from "./tauriEnv";
 
 export interface DualSenseInfo {
@@ -35,6 +36,12 @@ export interface DualSenseInfo {
 /** Only the desktop app reads a DualSense natively. */
 export function dualSenseCapable(): boolean {
   return isTauriEnv() && !isMobile();
+}
+
+/** An app with a DualSense reader of its own: the desktop's, or the Android app's for one on a USB
+ *  cable (lib/padUsb.ts), which runs only when Settings lets it. */
+function readerHere(): boolean {
+  return isTauriEnv() && (!isMobile() || isAndroid());
 }
 
 /** Why a look for a DualSense found none it can use, for the log. */
@@ -94,7 +101,7 @@ export async function findDualSenseAtStart(
 
 /** Call `seen` when the app's reader opens a DualSense (each time it does); returns the stop. */
 export async function onDualSenseSeen(seen: () => void): Promise<() => void> {
-  if (!dualSenseCapable()) return () => {};
+  if (!readerHere()) return () => {};
   try {
     const un = await listen("pad-dualsense-seen", () => seen());
     return () => safeUnlisten(un);
@@ -126,9 +133,9 @@ export interface NativePadStats {
   light_write_errors: number;
 }
 
-/** The readers' counts for the stream now playing or just ended; null outside the desktop app. */
+/** The readers' counts for the stream now playing or just ended; null where the app has none. */
 export async function nativePadStats(): Promise<NativePadStats | null> {
-  if (!dualSenseCapable()) return null;
+  if (!readerHere()) return null;
   try {
     return (await rawInvoke<NativePadStats>("pad_dualsense_stats")) ?? null;
   } catch {
@@ -199,7 +206,21 @@ export class HapticsRumble {
     this.on = level > 0;
     return level;
   }
+
+  /** No frame has come for a while, or none counts any more: starts afresh. True when a level was
+   *  on, which has to be stopped now. */
+  end(): boolean {
+    const was = this.on;
+    this.sum = 0;
+    this.n = 0;
+    this.on = false;
+    return was;
+  }
 }
+
+/** The console sends haptics only while there are some: a silence this long is their end (#1435).
+ *  Frames come every 10 ms, so this is well past a late one. */
+export const HAPTICS_SILENCE_MS = 150;
 
 /** How often a held rumble level is renewed: well inside the app's 5 s hold. */
 const RUMBLE_RENEW_MS = 1000;
@@ -304,6 +325,10 @@ export class PadLight {
   }
 }
 
+/** What may be done with haptics frames just now: played on the pad where that works ("fine"), made
+ *  rumble of ("plain", for the rest of the stream), or nothing ("none"). */
+export type HapticsChoice = "fine" | "plain" | "none";
+
 /** The app side of one DualSense-mode stream. `vibrate` plays a rumble level on the pads (the
  *  stream's own rumble path, which honours Settings › Controller vibration). */
 export class DualSenseEffects implements DualSenseSink {
@@ -311,10 +336,12 @@ export class DualSenseEffects implements DualSenseSink {
   private pad = new PadRumble();
   private fallback = new HapticsRumble();
   private hapticsOff = false;
+  private silence: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     info: DualSenseInfo,
     private vibrate: (strong: number, weak: number) => void,
+    private choice: () => HapticsChoice = () => "fine",
   ) {
     this.native = info.usb && info.haptics;
     if (this.native) void invoke("pad_haptics_set", { on: true }).catch(() => (this.native = false));
@@ -326,10 +353,20 @@ export class DualSenseEffects implements DualSenseSink {
 
   intensity(haptics: number, triggers: number): void {
     this.hapticsOff = haptics === 0;
+    if (this.hapticsOff) this.hapticsEnd();
     void invoke("pad_dualsense_intensity", { haptics, triggers }).catch(() => {});
   }
 
   haptics(pcm: Uint8Array): void {
+    if (this.native) {
+      const choice = this.choice();
+      if (choice === "none") return;
+      if (choice === "plain") {
+        // Closed before the first level is written: the two are never felt together.
+        this.native = false;
+        void invoke("pad_haptics_set", { on: false }).catch(() => {});
+      }
+    }
     if (this.native) {
       // Not logged: a hundred a second. False: no stream opened on the pad, so rumble instead.
       void rawInvoke<boolean>("pad_haptics_push", { pcm: Array.from(pcm) })
@@ -342,6 +379,14 @@ export class DualSenseEffects implements DualSenseSink {
     if (this.hapticsOff) return;
     const level = this.fallback.push(pcm);
     if (level !== null) this.vibrate(level, level);
+    // A level holds until the next one, and after the last frame none comes.
+    clearTimeout(this.silence);
+    this.silence = setTimeout(() => this.hapticsEnd(), HAPTICS_SILENCE_MS);
+  }
+
+  private hapticsEnd(): void {
+    clearTimeout(this.silence);
+    if (this.fallback.end()) this.vibrate(0, 0);
   }
 
   rumble(strong: number, weak: number): Promise<boolean> {
@@ -350,6 +395,7 @@ export class DualSenseEffects implements DualSenseSink {
 
   /** The stream ended: rumble and triggers off, the pad's audio closed. */
   stop(): void {
+    clearTimeout(this.silence);
     this.pad.stop();
     void invoke("pad_haptics_set", { on: false }).catch(() => {});
   }

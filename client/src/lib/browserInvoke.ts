@@ -1219,6 +1219,7 @@ export async function browserInvoke<T>(
       return postJson<T>("/api/pkg/console-probe", {
         host: args["host"],
         path: args["path"],
+        parts: args["parts"] ?? false,
       });
 
     // Download-then-install: the engine pulls the package to ITS disk, which
@@ -1666,6 +1667,13 @@ export async function browserInvoke<T>(
       return postJson<T>("/api/ps5/cheats/delete", {
         addr: args["req"]?.addr,
         title_id: args["req"]?.title_id,
+      });
+
+    case "cheats_delete_file":
+      return postJson<T>("/api/ps5/cheats/delete-file", {
+        addr: args["req"]?.addr,
+        title_id: args["req"]?.title_id,
+        file: args["req"]?.file,
       });
 
     case "cheats_reload":

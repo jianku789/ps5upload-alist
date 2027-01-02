@@ -52,6 +52,21 @@ test("signs what the app's own test expects", () => {
   assert.ok(rust.includes(sig.trim()), sig);
 });
 
+test("a key with // in it is read whole, and a comment is no key", () => {
+  // About one key in 80 has it; cut off there, the app seemed to have no key at all.
+  let keys;
+  let key;
+  do {
+    keys = generateKeyPairSync("ed25519");
+    key = keys.publicKey.export({ type: "spki", format: "der" }).subarray(12).toString("base64");
+  } while (!key.includes("//"));
+  const env = { UPDATE_SIGNING_KEY: keys.privateKey.export({ type: "pkcs8", format: "pem" }), REQUIRE_KEY: "1" };
+  const { said } = run([SIGN, VERIFY], env, [key]);
+  assert.doesNotMatch(said[0].out, /warning/);
+  assert.equal(said[1].code, 0, said[1].out);
+  assert.match(said[1].out, /signature good/);
+});
+
 test("a signature counts for its own manifest and a key in the app only", () => {
   const env = { UPDATE_SIGNING_KEY: pem };
   assert.equal(run([SIGN, VERIFY], env, ["CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=", publicKey]).said[1].code, 0);
@@ -68,13 +83,13 @@ test("an app without a key checks nothing, unless one is required", () => {
   assert.equal(run([SIGN, VERIFY], { ...env, REQUIRE_KEY: "1" }).said[1].code, 1);
 });
 
-test("without a usable key the release still comes out, unsigned, with a warning that quotes nothing", () => {
+test("without a usable key signing fails, with a reason that quotes nothing", () => {
   const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
   for (const key of ["", "  ", "sEcReT", rsa]) {
     const { said, sig } = run([SIGN], { UPDATE_SIGNING_KEY: key });
-    assert.equal(said[0].code, 0);
+    assert.equal(said[0].code, 1);
     assert.equal(sig, null);
-    assert.match(said[0].out, /^::warning::[^\n]*\n$/);
+    assert.match(said[0].out, /^::error::[^\n]*\n$/);
     assert.doesNotMatch(said[0].out, /sEcReT|BEGIN/);
   }
 });

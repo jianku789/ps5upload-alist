@@ -106,6 +106,8 @@ pub struct Pool {
     /// open a handshake (an unpaired console may show a pairing code per handshake, and the
     /// console caps connections per IP) or block on an unreachable console for every call.
     refusals: Mutex<HashMap<String, Refusal>>,
+    /// When each console was last found ready for a job (by host).
+    ready: Mutex<HashMap<String, Instant>>,
     refusal_ttl: Duration,
     /// How long "this console is not paired" is remembered: longer than any status poll, so a
     /// poll never opens a handshake (and a console pop-up) for a console known to need a code.
@@ -523,6 +525,7 @@ impl Pool {
             connecting: Mutex::default(),
             pending: Default::default(),
             refusals: Mutex::default(),
+            ready: Mutex::default(),
             refusal_ttl: REFUSAL_TTL,
             not_paired_ttl: NOT_PAIRED_TTL,
             busy_tries: DEFAULT_BUSY_TRIES,
@@ -592,6 +595,7 @@ impl Pool {
             connecting: Mutex::default(),
             pending: Default::default(),
             refusals: Mutex::default(),
+            ready: Mutex::default(),
             refusal_ttl: REFUSAL_TTL,
             not_paired_ttl: NOT_PAIRED_TTL,
             busy_tries: DEFAULT_BUSY_TRIES,
@@ -734,6 +738,23 @@ impl Pool {
         true
     }
 
+    /// `console` was just found ready ([`crate::console::require_in`]).
+    pub(crate) fn note_ready(&self, console: &str) {
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host_of(console), Instant::now());
+    }
+
+    /// Whether `console` was found ready within `within`.
+    pub(crate) fn ready_within(&self, console: &str, within: Duration) -> bool {
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&host_of(console))
+            .is_some_and(|t| t.elapsed() < within)
+    }
+
     /// Forgets a remembered failure: a pairing or any successful session just proved the
     /// console usable, so the next call must not repeat the old answer.
     pub fn clear_refusal(&self, console: &str) {
@@ -851,6 +872,16 @@ impl Pool {
         None
     }
 
+    /// [`Self::pinned`], also where a host name was written with other capitals: a name is the same
+    /// in any. Only to tell consoles apart; a connection checks the key of its own spelling.
+    fn pinned_name(&self, host: &str) -> Option<[u8; 32]> {
+        self.pinned(host).or_else(|| {
+            let text = std::fs::read_to_string(self.dir.join("consoles")).ok()?;
+            let mut hosts = text.lines().filter_map(|l| l.split_once(' ')).map(|l| l.0);
+            self.pinned(hosts.find(|h| h.eq_ignore_ascii_case(host))?)
+        })
+    }
+
     /// Records `host → key`, first pin only: a known host's line is replaced with the
     /// same key, never re-pinned to a different one (a changed key there is refused by
     /// `connect_expecting`, and this only runs after that passed). Written through a
@@ -899,10 +930,10 @@ impl Pool {
     /// address pins it, as for any address. A console that does not trust this engine yet is
     /// still matched by its key, and no code is confirmed.
     pub async fn same_console(&self, old: &str, new: &str) -> ConsoleMatch {
-        let Some(want) = self.pinned(&host_of(old)) else {
+        let Some(want) = self.pinned_name(&host_of(old)) else {
             return ConsoleMatch::Unknown;
         };
-        if let Some(have) = self.pinned(&host_of(new)) {
+        if let Some(have) = self.pinned_name(&host_of(new)) {
             return if have == want {
                 ConsoleMatch::Same
             } else {
@@ -1674,6 +1705,25 @@ mod peek_tests {
             .peek_console(&dead_addr, Duration::from_secs(2))
             .await
             .is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A host name is one console in any capitals. Nothing is asked: both are known.
+    #[tokio::test]
+    async fn a_name_in_other_capitals_is_the_same_console() {
+        let d = std::env::temp_dir().join(format!("ava1-names-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("ava")).unwrap();
+        let pool = Pool::new(d.join("ava"));
+        pool.pin("PS5.Example", [7u8; 32]);
+        pool.pin("192.0.2.1", [7u8; 32]);
+        pool.pin("192.0.2.2", [8u8; 32]);
+        for (old, new, want) in [
+            ("ps5.example", "192.0.2.1", ConsoleMatch::Same),
+            ("192.0.2.1", "ps5.EXAMPLE", ConsoleMatch::Same),
+            ("ps5.example", "192.0.2.2", ConsoleMatch::Different),
+        ] {
+            assert_eq!(pool.same_console(old, new).await, want, "{old} {new}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

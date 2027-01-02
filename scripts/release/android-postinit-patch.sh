@@ -36,6 +36,8 @@
 #    (client/src/state/uiScale.ts), which rescales the rem root and so resizes
 #    the entire UI. The two fixes are complementary.
 #
+# 3c) No Android focus highlight (a white layer) over the whole page. See step (3c) below.
+#
 # Also: the launcher icons, copied from client/src-tauri/icons/android, and <uses-permission>
 # injection: all-files storage access for the in-app picker, and Wi-Fi multicast/state
 # permissions so mDNS console discovery can receive 224.0.0.251:5353 (see the perms list below).
@@ -78,6 +80,9 @@
 # 19) A check that the FileProvider Captures › Share uses is there. See step (19) below.
 # 20) Gradle and its packages checked by SHA-256 (android-gradle-checksums.mjs). See step (20) below.
 # 21) The native code compressed in the APK. See step (21) below.
+# 22) What controllers the device has and what they can do, for a bug report (#1435):
+#     ControllerInventory.kt and PS5UploadControllers. See step (22) below.
+# 23) A DualSense on a USB cable for Remote Play (#1435): PadUsb.kt. See step (23) below.
 #
 # A WebView renderer crash is handled in wry's generated RustWebViewClient, which this script
 # cannot patch (it is written during the Rust build): see client/.cargo/config.toml.
@@ -230,7 +235,7 @@ else
   # the template and is patched again.
   python3 - "$mainactivity" <<'PY'
 import sys
-REV = "// ps5upload-patch-rev: 7\n"
+REV = "// ps5upload-patch-rev: 8\n"
 TEMPLATE = """package com.phantomptr.ps5upload
 
 import android.os.Bundle
@@ -319,6 +324,34 @@ idx = src.rstrip().rfind("}")
 src = src[:idx] + members + src[idx:]
 open(path, "w", encoding="utf-8").write(src)
 print("patched MainActivity.kt with PS5UploadTheme")
+PY
+fi
+
+# --- (3c) no focus highlight over the whole page -----------------------
+# When a controller's D-pad or a key gives the WebView the focus (the app started with no touch
+# since), Android lays its default focus highlight over the focused view: here the whole app, and
+# the Remote Play picture with it. In dark mode that is a white layer that a later touch does not
+# take away; only starting the app again did (phantomptr/ps4upload#228, on a PlayStation Portal).
+# Measured on an Android 13 emulator with a virtual DualSense: the page's #1e1e20 read 98,98,99
+# without this line (a 30 % white layer, as in that report) and 30,30,32 with it. The page draws
+# its own focus rings. Android 8 and later have the highlight. Idempotent via the property's name.
+if [ -n "$mainactivity" ]; then
+  python3 - "$mainactivity" <<'PY'
+import sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+if "defaultFocusHighlightEnabled" in src:
+    print("MainActivity.kt already has no focus highlight — skipping")
+    sys.exit(0)
+anchor = "    super.onWebViewCreate(webView)\n"
+if anchor not in src:
+    sys.exit("::error::onWebViewCreate not found in MainActivity.kt (step 3 must run first)")
+src = src.replace(anchor, anchor + """    // The page draws its own focus rings. Without this Android lays its focus highlight over the
+    // whole page once a D-pad or controller key gives the WebView the focus (step 3c).
+    if (android.os.Build.VERSION.SDK_INT >= 26) webView.defaultFocusHighlightEnabled = false
+""", 1)
+open(path, "w", encoding="utf-8").write(src)
+print("patched MainActivity.kt with no focus highlight over the page")
 PY
 fi
 
@@ -2337,6 +2370,8 @@ features = [
     "android.hardware.camera.autofocus",
     "android.hardware.wifi",
     "android.software.leanback",
+    # A DualSense on a cable (step 23), only where the device takes USB devices.
+    "android.hardware.usb.host",
 ]
 missing = [f for f in features if f'android:name="{f}"' not in src]
 if missing:
@@ -2775,11 +2810,17 @@ PY
 # the page cannot decode the stream though the device can. NativeVideo.kt decodes it with MediaCodec
 # onto a surface BEHIND the WebView; the page is see-through where the picture is
 # (client/src/lib/androidVideo.ts) and keeps everything else. Used only where the WebView can't.
+#
+# NativeVideoGl.kt is its second way (#1435), used only while a picture tool is on
+# (client/src/lib/androidVideoTools.ts): the decoder's pictures go through the page's own shaders on
+# their way to the same surface. With the tools off none of it is made, and the decoder draws onto
+# the surface itself, which is the shortest way there is.
 if [ -n "$mainactivity" ]; then
   cat >"$(dirname "$mainactivity")/NativeVideo.kt" <<'KT'
 package com.phantomptr.ps5upload
 
 import android.app.Activity
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -2788,8 +2829,10 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -2797,6 +2840,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import java.io.ByteArrayOutputStream
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -2832,6 +2876,16 @@ class NativeVideo(
   private var fps = 60
   private var shownW = 0
   private var shownH = 0
+  // The picture tools: what the next start draws with (null: the decoder draws by itself), whether
+  // the decoder that runs was started with them, and what draws them.
+  private var next: NativeVideoGl.Plan? = null
+  private var tooled: NativeVideoGl.Plan? = null
+  private var gl: NativeVideoGl? = null
+
+  // The last screenshot: null while it is taken, "" when it failed, else a PNG in base64, and how
+  // much of it the page has.
+  @Volatile private var shot: String? = ""
+  @Volatile private var given = 0
 
   // Main thread only.
   private var view: SurfaceView? = null
@@ -2852,6 +2906,8 @@ class NativeVideo(
       restart = false
       lost = false
       opened = true
+      tooled = next
+      next = null
       if (surface != null) start()
     }
     activity.runOnUiThread { attach() }
@@ -2866,8 +2922,9 @@ class NativeVideo(
       return poll()
     }
     synchronized(lock) {
-      // Without a surface nothing can be shown, and what is left out now is of no use later.
-      if (opened && error == null && !lost) {
+      // Without a surface nothing can be shown, and what is left out now is of no use later. Nor
+      // while the picture tools are made ready: the page starts from a new key frame then.
+      if (opened && error == null && !lost && gl?.ready != false) {
         waiting.addLast(Frame(bytes, at.toLong(), key))
         if (waiting.size > MOST_WAITING) {
           waiting.clear()
@@ -2882,9 +2939,18 @@ class NativeVideo(
   @JavascriptInterface
   fun poll(): String = synchronized(lock) {
     val o = JSONObject()
-    val e = error
+    val e = error ?: gl?.error
     o.put("s", if (e != null) "error" else if (restart) "restart" else "ok")
-    if (e != null) o.put("e", e)
+    if (e != null) {
+      o.put("e", e)
+      // It happened with the picture tools on: without them it may well work.
+      if (tooled != null) o.put("f", true)
+    }
+    gl?.let {
+      if (!it.ready) o.put("b", true)
+      it.take(shown)
+      it.sample()?.let { g -> o.put("g", JSONArray(g)) }
+    }
     o.put("q", waiting.size)
     if (shown.isNotEmpty()) {
       o.put("t", JSONArray(shown))
@@ -2895,6 +2961,87 @@ class NativeVideo(
       o.put("h", shownH)
     }
     o.toString()
+  }
+
+  /** The picture tools (androidVideoTools.ts `DevicePlan`): numbers and switches, the shaders are
+   *  the app's own. A stream that is drawn with them takes the new values at once; else they are for
+   *  the next `open`, and only for that one: without this call it decodes straight onto the surface. */
+  @JavascriptInterface
+  fun tools(plan: String) {
+    val p = try {
+      if (plan.isEmpty()) null else NativeVideoGl.Plan(JSONObject(plan))
+    } catch (e: org.json.JSONException) {
+      Log.w(TAG, "the picture tools' settings", e)
+      null
+    }
+    synchronized(lock) {
+      val now = gl
+      // For the next `open` in any case: a page that was loaded again never closed the stream before.
+      next = p
+      if (opened && tooled != null && p != null) {
+        // Also while it waits for its surface.
+        tooled = p
+        now?.plan = p
+      }
+    }
+  }
+
+  /** Takes a screenshot of the picture at its own size; `shotTaken` has it a moment later. */
+  @JavascriptInterface
+  fun shoot() {
+    shot = null
+    given = 0
+    val (w, h) = synchronized(lock) {
+      gl?.let {
+        it.shoot { picture -> keep(picture) }
+        return
+      }
+      if (shownW > 0) Pair(shownW, shownH) else Pair(width, height)
+    }
+    activity.runOnUiThread {
+      val v = view
+      if (v == null || w <= 0 || !v.holder.surface.isValid) return@runOnUiThread keep(null)
+      try {
+        val to = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        PixelCopy.request(v, to, { result -> keep(if (result == PixelCopy.SUCCESS) to else null) }, Handler(Looper.getMainLooper()))
+      } catch (e: Exception) {
+        Log.w(TAG, "a screenshot", e)
+        keep(null)
+      }
+    }
+  }
+
+  /** "": not done yet. "-": it failed. Else the PNG in base64, a piece with each call (the page's
+   *  only thread waits for each of them), and "." after the last. */
+  @JavascriptInterface
+  fun shotTaken(): String {
+    val s = shot ?: return ""
+    if (s.isEmpty()) return "-"
+    val from = given
+    if (from >= s.length) {
+      shot = ""
+      return "."
+    }
+    given = minOf(s.length, from + PIECE)
+    return s.substring(from, given)
+  }
+
+  /** Writing a PNG takes a good part of a second: never on a thread the picture needs. */
+  private fun keep(picture: Bitmap?) {
+    if (picture == null) {
+      shot = ""
+      return
+    }
+    Thread({
+      shot = try {
+        val out = ByteArrayOutputStream()
+        if (picture.compress(Bitmap.CompressFormat.PNG, 100, out)) Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP) else ""
+      } catch (e: OutOfMemoryError) {
+        ""
+      } finally {
+        picture.recycle()
+      }
+    }, "ps5upload-shot").start()
   }
 
   /** Where the picture goes, in the WebView's pixels. Nothing: out of sight, kept for the next. */
@@ -2928,6 +3075,7 @@ class NativeVideo(
   fun close() {
     synchronized(lock) {
       opened = false
+      next = null
       release()
     }
     // A decoder started over opens again at once: the surface goes only when the page has let
@@ -3012,6 +3160,21 @@ class NativeVideo(
   private fun start() {
     val to = surface ?: return
     if (codec != null) return
+    val plan = tooled ?: return decode(to)
+    if (gl != null) return
+    // OpenGL can take its time, and this may be the app's main thread: nobody waits. Once it is
+    // ready, the decoder starts on its own thread, if it is still wanted then.
+    val t = decoderThread()
+    gl = NativeVideoGl(to, width, height, plan) { g ->
+      Handler(t.looper).post {
+        synchronized(lock) { if (g === gl && opened && surface === to && codec == null && g.error == null) decode(g.input) }
+      }
+    }
+  }
+
+  private fun decoderThread(): HandlerThread = worker ?: HandlerThread("ps5upload-video").also { it.start(); worker = it }
+
+  private fun decode(to: Surface) {
     val name = decoderFor(width, height) ?: return fail("this device has no H.264 decoder")
     if (!begin(name, to, true) && !begin(name, to, false)) fail("the decoder $name did not start")
   }
@@ -3029,7 +3192,7 @@ class NativeVideo(
           c.codecInfo.getCapabilitiesForType(MIME).isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
         ) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
       }
-      val t = worker ?: HandlerThread("ps5upload-video").also { it.start(); worker = it }
+      val t = decoderThread()
       inputs.clear()
       c.setCallback(answers, Handler(t.looper))
       c.configure(f, to, null, 0)
@@ -3060,7 +3223,7 @@ class NativeVideo(
         try {
           // On the screen at the next refresh: the newest picture is the one to play by.
           c.releaseOutputBuffer(index, true)
-          if (shown.size < MOST_WAITING) shown.add(info.presentationTimeUs)
+          if (gl == null && shown.size < MOST_WAITING) shown.add(info.presentationTimeUs)
         } catch (e: IllegalStateException) {
           fail("showing a picture: ${e.message}")
         }
@@ -3076,6 +3239,7 @@ class NativeVideo(
         if (f.containsKey("crop-bottom") && f.containsKey("crop-top")) h = f.getInteger("crop-bottom") - f.getInteger("crop-top") + 1
         shownW = w
         shownH = h
+        gl?.size(w, h)
       }
     }
 
@@ -3120,6 +3284,9 @@ class NativeVideo(
     }
     worker?.quitSafely()
     worker = null
+    // After the decoder that draws into it. It does not touch the surface any more then.
+    gl?.release()
+    gl = null
   }
 
   private companion object {
@@ -3127,10 +3294,565 @@ class NativeVideo(
     const val MIME = "video/avc"
     const val MOST_WAITING = 240
     const val MOST_INPUT = 4 * 1024 * 1024
+    /** Four letters of base64 are three whole bytes: each piece can be read by itself. */
+    const val PIECE = 32 * 1024 * 4
   }
 }
 KT
   echo "wrote NativeVideo.kt"
+  cat >"$(dirname "$mainactivity")/NativeVideoGl.kt" <<'KT'
+package com.phantomptr.ps5upload
+
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES30
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.json.JSONObject
+
+/**
+ * The picture tools for a picture the device decodes itself (#1435): the decoder draws into `input`,
+ * and each picture goes through the page's shaders (client/src/lib/pictureShaders.ts) onto the surface
+ * the decoder would have drawn on. Made only while a tool is on.
+ * Written by scripts/release/android-postinit-patch.sh (step 18); edit it there.
+ *
+ * Everything of OpenGL lives on one thread of its own, which never waits for a lock of NativeVideo:
+ * NativeVideo holds its lock while it waits for this thread to let go of the surface. The slow part,
+ * building the shaders, is done before the surface is touched; until then `release` waits for
+ * nothing. What goes wrong is left in `error`, where NativeVideo's next answer to the page finds it.
+ *
+ * `then` is called on the OpenGL thread once `input` is there and pictures can be drawn.
+ */
+class NativeVideoGl(
+  private val out: Surface,
+  width: Int,
+  height: Int,
+  @Volatile var plan: Plan,
+  private val then: (NativeVideoGl) -> Unit,
+) {
+  /** What is drawn (androidVideoTools.ts `DevicePlan`). */
+  class Plan(o: JSONObject) {
+    val brightness = o.getJSONArray("tone").getDouble(0).toFloat()
+    val contrast = o.getJSONArray("tone").getDouble(1).toFloat()
+    val saturation = o.getJSONArray("tone").getDouble(2).toFloat()
+    val deband = o.getBoolean("deband")
+    /** RCAS's `sharp`; null: not sharpened. */
+    val sharp: Float? = if (o.isNull("sharp")) null else o.getDouble("sharp").toFloat()
+    val crop = o.getBoolean("crop")
+    val nearest = o.getBoolean("nearest")
+    /** Left of this part of the width the picture stays as it came. */
+    val compare: Float? = if (o.isNull("compare")) null else o.getDouble("compare").toFloat()
+  }
+
+  private class Program(val id: Int) {
+    private val at = HashMap<String, Int>()
+    fun u(name: String): Int = at.getOrPut(name) { GLES30.glGetUniformLocation(id, name) }
+  }
+
+  private class Target(val tex: Int, val fb: Int) {
+    var w = 0
+    var h = 0
+    var fine = false
+  }
+
+  /** Where the decoder draws. */
+  lateinit var input: Surface
+    private set
+
+  /** Pictures can be drawn. */
+  @Volatile var ready = false
+    private set
+
+  private val asked = System.nanoTime()
+  @Volatile private var failure: String? = null
+
+  /** Why nothing is drawn, or not any more. */
+  val error: String?
+    get() = failure ?: if (!ready && System.nanoTime() - asked > MOST_START_NS) "the picture tools: the graphics chip did not answer" else null
+
+  // Whether the OpenGL thread may use the surface, and does: under `hold`.
+  private val hold = Any()
+  private var let = false
+  private var held = false
+
+  private val thread = HandlerThread("ps5upload-picture").also { it.start() }
+  private val handler = Handler(thread.looper)
+
+  @Volatile private var size = intArrayOf(width, height)
+
+  // Shared with NativeVideo's threads, under `said`.
+  private val said = Any()
+  private val times = ArrayList<Long>()
+  private var drawn = 0
+  private var skipped = 0
+  private var lastMs = -1.0
+
+  // The GL thread's own.
+  private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+  private var context: EGLContext = EGL14.EGL_NO_CONTEXT
+  private var config: EGLConfig? = null
+  private var window: EGLSurface = EGL14.EGL_NO_SURFACE
+  private var texture: SurfaceTexture? = null
+  private var external = 0
+  private var quad = 0
+  private val programs = HashMap<String, Program>()
+  private val targets = HashMap<String, Target>()
+  private val st = FloatArray(16)
+  private var last = -1L
+  private var timedAt = 0L
+  private var gone = false
+
+  init {
+    handler.post {
+      try {
+        make()
+        val mine = synchronized(hold) {
+          held = !let
+          held
+        }
+        if (mine) {
+          show()
+          ready = true
+          then(this)
+        }
+      } catch (e: Exception) {
+        stop(e.message ?: e.toString())
+      }
+    }
+  }
+
+  /** The size of the decoder's pictures. */
+  fun size(w: Int, h: Int) {
+    if (w > 0 && h > 0) size = intArrayOf(w, h)
+  }
+
+  /** Moves the times of the pictures drawn since the last call to `to`. */
+  fun take(to: MutableList<Long>) {
+    synchronized(said) {
+      to.addAll(times)
+      times.clear()
+    }
+  }
+
+  /** Pictures drawn, pictures skipped for a newer one, and how long the last one that was timed took
+   *  until the graphics chip was done with it, in ms. Null when none was timed since the last call. */
+  fun sample(): List<Any>? = synchronized(said) {
+    if (lastMs < 0) return null
+    val ms = lastMs
+    lastMs = -1.0
+    listOf(drawn, skipped, Math.round(ms * 10) / 10.0)
+  }
+
+  /** The picture as it is now, with the tools, at its own size. */
+  fun shoot(then: (Bitmap?) -> Unit) {
+    val asked = handler.post {
+      then(
+        try {
+          if (gone || last < 0 || error != null) null else picture()
+        } catch (e: Exception) {
+          Log.w(TAG, "a screenshot", e)
+          null
+        } catch (e: OutOfMemoryError) {
+          null
+        },
+      )
+    }
+    if (!asked) then(null)
+  }
+
+  /** Gives the surface back. The decoder that draws into `input` has to be gone. Called on the app's
+   *  main thread too: it waits only for a surface that is in use, and not for long. A driver that
+   *  hangs in the middle of a picture can then only get an error from a surface that is gone. */
+  fun release() {
+    val wait = synchronized(hold) {
+      let = true
+      held
+    }
+    val done = CountDownLatch(1)
+    handler.post {
+      try {
+        free()
+      } catch (e: Exception) {
+        Log.w(TAG, "letting go", e)
+      }
+      done.countDown()
+    }
+    thread.quitSafely()
+    if (wait && !done.await(MOST_WAIT_MS, TimeUnit.MILLISECONDS)) Log.w(TAG, "the graphics chip does not let go of the picture")
+  }
+
+  // ---- the GL thread ----
+
+  /** All but the surface. */
+  private fun make() {
+    display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+    val version = IntArray(2)
+    check(EGL14.eglInitialize(display, version, 0, version, 1)) { "EGL does not start (${egl()})" }
+    val configs = arrayOfNulls<EGLConfig>(1)
+    val found = IntArray(1)
+    val want = intArrayOf(
+      EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+      EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+      EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
+      EGL14.EGL_NONE,
+    )
+    check(EGL14.eglChooseConfig(display, want, 0, configs, 0, 1, found, 0) && found[0] > 0) { "no OpenGL ES 3 (${egl()})" }
+    context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
+    check(context != EGL14.EGL_NO_CONTEXT) { "no OpenGL ES 3 context (${egl()})" }
+    config = configs[0]
+    // A point of its own to start with: building the shaders needs no more.
+    window = EGL14.eglCreatePbufferSurface(display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
+    check(window != EGL14.EGL_NO_SURFACE) { "nothing to draw on (${egl()})" }
+    check(EGL14.eglMakeCurrent(display, window, window, context)) { "nothing can be drawn on (${egl()})" }
+
+    val made = IntArray(1)
+    GLES30.glGenBuffers(1, made, 0)
+    quad = made[0]
+    val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    corners.put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)).position(0)
+    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quad)
+    GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 32, corners, GLES30.GL_STATIC_DRAW)
+    GLES30.glEnableVertexAttribArray(0)
+    GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, 0)
+
+    GLES30.glGenTextures(1, made, 0)
+    external = made[0]
+    GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, external)
+    GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+    GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+    val t = SurfaceTexture(external)
+    texture = t
+    input = Surface(t)
+
+    // All shaders now, each drawn with once (many drivers build one only then): no picture waits
+    // for that later, whichever tool is turned on.
+    val small = target("warm", 16, 16, false)
+    val to = target("warmed", 16, 16, false)
+    for (name in NATIVE_VIDEO_SHADERS.keys) {
+      if (!name.startsWith("fs_")) continue
+      if (name == "fs_colour") GLES30.glUseProgram(program("colour").id) else use(name.substring(3), small)
+      GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+    }
+    GLES30.glFinish()
+    forget("warm", small)
+    forget("warmed", to)
+    val e = GLES30.glGetError()
+    check(e == GLES30.GL_NO_ERROR) { "OpenGL error 0x${Integer.toHexString(e)}" }
+  }
+
+  /** From here on the surface is in use. */
+  private fun show() {
+    val before = window
+    try {
+      window = EGL14.eglCreateWindowSurface(display, config, out, intArrayOf(EGL14.EGL_NONE), 0)
+      check(window != EGL14.EGL_NO_SURFACE) { "no way onto the surface (${egl()})" }
+      check(EGL14.eglMakeCurrent(display, window, window, context)) { "the surface cannot be drawn on (${egl()})" }
+    } finally {
+      if (window !== before) EGL14.eglDestroySurface(display, before)
+    }
+    // A picture never waits for the screen: the newest one is shown at the next refresh.
+    EGL14.eglSwapInterval(display, 0)
+    texture?.setOnFrameAvailableListener({ arrived() }, handler)
+    Log.i(TAG, "drawing with the picture tools on ${GLES30.glGetString(GLES30.GL_RENDERER)}")
+  }
+
+  private fun egl(): String = "0x" + Integer.toHexString(EGL14.eglGetError())
+
+  private fun program(name: String): Program = programs.getOrPut(name) {
+    val id = GLES30.glCreateProgram()
+    for ((type, key) in listOf(GLES30.GL_VERTEX_SHADER to if (name == "colour") "vs_video" else "vs", GLES30.GL_FRAGMENT_SHADER to "fs_$name")) {
+      val s = GLES30.glCreateShader(type)
+      GLES30.glShaderSource(s, NATIVE_VIDEO_SHADERS.getValue(key))
+      GLES30.glCompileShader(s)
+      val ok = IntArray(1)
+      GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
+      check(ok[0] != 0) { "the shader $key: ${GLES30.glGetShaderInfoLog(s).take(200)}" }
+      GLES30.glAttachShader(id, s)
+      GLES30.glDeleteShader(s)
+    }
+    GLES30.glBindAttribLocation(id, 0, "p")
+    GLES30.glLinkProgram(id)
+    val ok = IntArray(1)
+    GLES30.glGetProgramiv(id, GLES30.GL_LINK_STATUS, ok, 0)
+    check(ok[0] != 0) { "the shaders of $name: ${GLES30.glGetProgramInfoLog(id).take(200)}" }
+    Program(id)
+  }
+
+  /** The decoder drew a picture. Of several that wait, only the newest is worth drawing. */
+  private fun arrived() {
+    val t = texture ?: return
+    if (gone || error != null) return
+    try {
+      val from = System.nanoTime()
+      var new = 0
+      while (true) {
+        t.updateTexImage()
+        if (t.timestamp == last) break
+        last = t.timestamp
+        new++
+      }
+      if (new == 0) return
+      t.getTransformMatrix(st)
+      val w = measure(EGL14.EGL_WIDTH)
+      val h = measure(EGL14.EGL_HEIGHT)
+      draw(0, w, h)
+      // Now and then, how long it all took (by the clock too: with few pictures a second, one in ten
+      // would say it late). The chip is asked before the picture goes out, as
+      // that is what it waits for too.
+      if (timedAt == 0L) timedAt = from
+      val timed = drawn % TIME_EVERY == TIME_EVERY - 1 || from - timedAt > TIME_EVERY_NS
+      if (timed) timedAt = from
+      if (timed) GLES30.glFinish()
+      val ms = (System.nanoTime() - from) / 1e6
+      if (!EGL14.eglSwapBuffers(display, window)) {
+        // The surface is on its way out: NativeVideo hears of that by itself.
+        if (out.isValid) stop("the surface takes no picture (${egl()})")
+        return
+      }
+      val e = GLES30.glGetError()
+      if (e != GLES30.GL_NO_ERROR) return stop("OpenGL error 0x${Integer.toHexString(e)}")
+      synchronized(said) {
+        drawn++
+        skipped += new - 1
+        if (timed) lastMs = ms
+        if (times.size < MOST_TIMES) times.add(last / 1000)
+      }
+    } catch (e: Exception) {
+      stop(e.message ?: e.toString())
+    }
+  }
+
+  private fun stop(why: String) {
+    Log.w(TAG, why)
+    failure = "the picture tools: $why"
+  }
+
+  private fun measure(what: Int): Int {
+    val v = IntArray(1)
+    EGL14.eglQuerySurface(display, window, what, v, 0)
+    return maxOf(1, v[0])
+  }
+
+  /** The rows shown of a picture, as rpPicture.ts `cropRect`. */
+  private fun band(w: Int, h: Int, crop: Boolean): Int =
+    if (!crop) h else minOf(h, (Math.round(w * 9 / 21.0 / 2) * 2).toInt())
+
+  /** The picture with the tools into a framebuffer of `ow`x`oh` whose rows count from the bottom
+   *  (0: the surface). */
+  private fun draw(fb: Int, ow: Int, oh: Int) {
+    val p = plan
+    val (w, full) = size
+    val h = band(w, full, p.crop)
+    val top = Math.round((full - h) / 2.0).toFloat() / full
+    val part = h.toFloat() / full
+    if (!p.deband && p.sharp == null) {
+      // Colours alone: the decoder's picture straight to the size it is shown at.
+      into(fb, ow, oh)
+      colour(p, true, false, top, part)
+    } else {
+      // These read the points next to each other, so they work at the picture's own size.
+      val same = ow == w && oh == h
+      val first = target("colour", w, h, false)
+      colour(p, !p.deband, true, top, part)
+      var from = first
+      if (p.deband && p.sharp != null) {
+        from = target("deband", w, h, true)
+        deband(p, first, false)
+      }
+      val end = if (same) null else target("out", w, h, false)
+      if (same) into(fb, ow, oh)
+      if (p.sharp == null) deband(p, first, true)
+      else {
+        val u = use("rcas", from)
+        GLES30.glUniform1f(u.u("sharp"), p.sharp)
+        GLES30.glUniform1f(u.u("fine"), if (from.fine) 1f else 0f)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+      }
+      if (end != null) {
+        into(fb, ow, oh)
+        use("copy", end)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+      }
+    }
+    val at = p.compare ?: return
+    // Left of the line once more, as it came.
+    val x = Math.round(at.coerceIn(0f, 1f) * ow)
+    val line = maxOf(2, Math.round(ow / 960f))
+    GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+    GLES30.glScissor(0, 0, x, oh)
+    colour(p, false, false, top, part)
+    GLES30.glScissor(maxOf(0, x - line / 2), 0, line, oh)
+    GLES30.glClearColor(1f, 1f, 1f, 1f)
+    GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+    GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+  }
+
+  /** The colour pass, reading the decoder's picture. `down`: into a texture, its top row first. */
+  private fun colour(p: Plan, tone: Boolean, down: Boolean, top: Float, part: Float) {
+    val u = program("colour")
+    GLES30.glUseProgram(u.id)
+    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, external)
+    val filter = if (p.nearest) GLES30.GL_NEAREST else GLES30.GL_LINEAR
+    GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, filter)
+    GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, filter)
+    GLES30.glUniform1i(u.u("t"), 0)
+    GLES30.glUniformMatrix4fv(u.u("st"), 1, false, st, 0)
+    if (down) GLES30.glUniform4f(u.u("src"), 0f, top + part, 1f, -part)
+    else GLES30.glUniform4f(u.u("src"), 0f, top, 1f, part)
+    GLES30.glUniform1f(u.u("bright"), if (tone) p.brightness else 0f)
+    GLES30.glUniform1f(u.u("contr"), if (tone) p.contrast else 1f)
+    GLES30.glUniform1f(u.u("satur"), if (tone) p.saturation else 1f)
+    GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+  }
+
+  private fun deband(p: Plan, from: Target, end: Boolean) {
+    val u = use("deband", from)
+    GLES30.glUniform3f(u.u("tone"), p.brightness, p.contrast, p.saturation)
+    GLES30.glUniform1f(u.u("onCanvas"), if (end) 1f else 0f)
+    GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+  }
+
+  private fun use(name: String, from: Target): Program {
+    val u = program(name)
+    GLES30.glUseProgram(u.id)
+    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, from.tex)
+    GLES30.glUniform1i(u.u("t"), 0)
+    GLES30.glUniform2i(u.u("maxp"), from.w - 1, from.h - 1)
+    return u
+  }
+
+  private fun into(fb: Int, w: Int, h: Int) {
+    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fb)
+    GLES30.glViewport(0, 0, w, h)
+  }
+
+  /** A texture between two passes, bound for drawing into. `fine`: 1024 shades. */
+  private fun target(name: String, w: Int, h: Int, fine: Boolean): Target {
+    val t = targets.getOrPut(name) {
+      val made = IntArray(2)
+      GLES30.glGenTextures(1, made, 0)
+      GLES30.glGenFramebuffers(1, made, 1)
+      GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, made[0])
+      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+      Target(made[0], made[1])
+    }
+    if (t.w != w || t.h != h) {
+      GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t.tex)
+      if (fine) GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB10_A2, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_INT_2_10_10_10_REV, null)
+      else GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+      GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, t.fb)
+      GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, t.tex, 0)
+      check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) { "no texture of ${w}x$h to draw into" }
+      t.w = w
+      t.h = h
+      t.fine = fine
+    }
+    into(t.fb, w, h)
+    return t
+  }
+
+  private fun forget(name: String, t: Target) {
+    GLES30.glDeleteFramebuffers(1, intArrayOf(t.fb), 0)
+    GLES30.glDeleteTextures(1, intArrayOf(t.tex), 0)
+    targets.remove(name)
+  }
+
+  private fun picture(): Bitmap {
+    val (w, full) = size
+    val h = band(w, full, plan.crop)
+    val to = target("shot", w, h, false)
+    draw(to.fb, w, h)
+    val pixels = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+    into(to.fb, w, h)
+    GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
+    // Taken once in a while: its memory is not kept for the next one.
+    forget("shot", to)
+    val e = GLES30.glGetError()
+    check(e == GLES30.GL_NO_ERROR) { "OpenGL error 0x${Integer.toHexString(e)}" }
+    val upside = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    upside.copyPixelsFromBuffer(pixels)
+    val turned = Bitmap.createBitmap(upside, 0, 0, w, h, Matrix().apply { setScale(1f, -1f) }, false)
+    if (turned !== upside) upside.recycle()
+    return turned
+  }
+
+  private fun free() {
+    if (gone) return
+    gone = true
+    if (this::input.isInitialized) input.release()
+    texture?.setOnFrameAvailableListener(null)
+    texture?.release()
+    texture = null
+    if (display == EGL14.EGL_NO_DISPLAY) return
+    // The textures, buffers and programs are the context's alone: they go with it.
+    EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+    if (window != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, window)
+    if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+    window = EGL14.EGL_NO_SURFACE
+    context = EGL14.EGL_NO_CONTEXT
+    EGL14.eglReleaseThread()
+    // Not eglTerminate: the display is the whole app's, and Android's own drawing uses it.
+    display = EGL14.EGL_NO_DISPLAY
+  }
+
+  private companion object {
+    const val TAG = "PS5UploadVideo"
+    /** One picture in so many is timed: waiting for the chip costs a little. */
+    const val TIME_EVERY = 10
+    const val TIME_EVERY_NS = 200_000_000L
+    const val MOST_TIMES = 240
+    /** The longest it may take until pictures can be drawn. */
+    const val MOST_START_NS = 3_000_000_000L
+    /** The longest the app waits for the surface. */
+    const val MOST_WAIT_MS = 400L
+  }
+}
+KT
+  echo "wrote NativeVideoGl.kt"
+  # The shaders are the page's (client/src/lib/pictureShaders.ts), written into the app: any page in
+  # the web view can call the bridge, so it takes numbers from there and no program text.
+  node --input-type=module - "$root/client/src/lib/pictureShaders.ts" "$(dirname "$mainactivity")/NativeVideoShaders.kt" <<'JS'
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const [from, to] = process.argv.slice(2);
+const { DEVICE_SHADERS } = await import(pathToFileURL(from).href);
+const all = Object.entries(DEVICE_SHADERS).map(([name, text]) => {
+  if (!/^\w+$/.test(name) || text.includes("$") || text.includes('"""')) {
+    console.error(`::error::the shader ${name} cannot be written as Kotlin text`);
+    process.exit(1);
+  }
+  return `  "${name}" to """${text}""",\n`;
+});
+writeFileSync(
+  to,
+  `package com.phantomptr.ps5upload
+
+// Written by scripts/release/android-postinit-patch.sh (step 18) from client/src/lib/pictureShaders.ts.
+internal val NATIVE_VIDEO_SHADERS: Map<String, String> = mapOf(
+${all.join("")})
+`,
+);
+JS
+  echo "wrote NativeVideoShaders.kt"
 
   python3 - "$mainactivity" <<'PY'
 import sys
@@ -3155,6 +3877,1074 @@ brace = src.index("{", src.index("class MainActivity"))
 src = src[:brace + 1] + "\n  // Remote Play decoded by the device itself (step 18).\n  private var nativeVideo: NativeVideo? = null\n" + src[brace + 1:]
 open(path, "w", encoding="utf-8").write(src)
 print("patched MainActivity.kt to expose PS5UploadVideo")
+PY
+fi
+
+# --- (22) controllers and what they can do, for a bug report (#1435) ------
+# Nobody on the project has every Android device (a PlayStation Portal, say), so a bug report made
+# on one has to show how its controls appear to an app. ControllerInventory.kt reads, when the page
+# asks for a report (window.PS5UploadControllers, client/src/lib/androidControllers.ts): every input
+# device (ids, sources, axes, gamepad keys, and from Android 12 its vibrators, lights, sensors and
+# whether it has a battery), the device's own vibrator, the sound outputs (haptics can travel as
+# extra sound channels), the USB devices by id and class, what an app may see of the kernel's HID
+# files, and the build facts and system features that tell one device from another.
+#
+# Only what any app may read: no new permission, nothing asked of the person, nothing written.
+# Never what names a device or a person (see the check below the class). It reads on a thread of
+# its own and the page takes what is there after a short wait, so a system call that hangs on one
+# device costs that part only. The class is rewritten on every run, like TransferService.
+#
+# Calls newer than the app's oldest Android (minSdk 24) stand behind Build.VERSION.SDK_INT checks
+# written so that Android's lint can follow them: `lint --check NewApi` on the class finds nothing
+# (a check through a variable, or a call moved out of its check, it does find). The bridge needs
+# no keep rule of its own: a release build keeps every @JavascriptInterface method, the rule all
+# the bridges here rely on (R8's seeds.txt lists its start(), state() and take()).
+if [ -n "$mainactivity" ]; then
+  cat >"$(dirname "$mainactivity")/ControllerInventory.kt" <<'KT'
+package com.phantomptr.ps5upload
+
+// Written by scripts/release/android-postinit-patch.sh (step 22); edit it there.
+
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.usb.UsbManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * What this device has for controllers and what they can do, as JSON for a bug report the person
+ * makes (#1435). Read on a thread of its own: `start`, then `state` until it says "done", then
+ * `take` (which also gives what was read so far, when one part hangs).
+ *
+ * Every part is bounded and no call may end the app: each is tried, and a refusal is written down
+ * as the answer. Calls newer than Android 7 (the app's oldest) stand behind a version check.
+ *
+ * Nothing here names a device or a person: no factory number, no hardware or network identifier,
+ * no user, no list of apps. A name people give their own things (a keyboard's, a headset's) is
+ * left out too. Nothing is asked of the person and nothing is written anywhere.
+ */
+object ControllerInventory {
+  private const val MOST_DEVICES = 32
+  private const val MOST_RANGES = 48
+  private const val MOST_PARTS = 32
+  private const val MOST_NODES = 32
+  private const val MOST_LINES = 240
+  private const val MOST_TEXT = 160
+  private const val MOST_FEATURES = 240
+  private const val MOST_CHARS = 200_000
+  private const val STALE_MS = 15_000L
+  private const val SONY = 0x054c
+  // Newer than the app's oldest Android, so by their numbers: SOURCE_MOUSE_RELATIVE and
+  // SOURCE_ROTARY_ENCODER (Android 8), SOURCE_SENSOR (Android 12).
+  private const val SOURCE_MOUSE_RELATIVE = 0x00020004
+  private const val SOURCE_ROTARY_ENCODER = 0x00400000
+  private const val SOURCE_SENSOR = 0x04000000
+
+  private val lock = Any()
+  private var report = JSONObject()
+  private var run = 0
+  private var began = 0L
+  @Volatile private var state = "idle"
+
+  /** Starts reading; a call while one reads changes nothing. */
+  fun start(ctx: Context) {
+    val app = ctx.applicationContext
+    val mine: Int
+    synchronized(lock) {
+      val now = SystemClock.elapsedRealtime()
+      // One that hangs in a system call is left behind after a while: a later report starts anew.
+      if (state.startsWith("running") && now - began < STALE_MS) return
+      run += 1
+      mine = run
+      began = now
+      report = JSONObject()
+      state = "running:build"
+    }
+    try {
+      // A thread with a looper: some of the system's managers want one where they are asked.
+      val t = HandlerThread("ps5upload-controllers")
+      t.start()
+      Handler(t.looper).post {
+        part(mine, "build") { build() }
+        part(mine, "system_features") { features(app) }
+        part(mine, "input_devices") { inputDevices() }
+        part(mine, "system_vibrator") { systemVibrator(app) }
+        part(mine, "audio") { audio(app) }
+        part(mine, "usb") { usb(app) }
+        part(mine, "files") { files() }
+        synchronized(lock) {
+          if (mine == run) {
+            report.put("took_ms", SystemClock.elapsedRealtime() - began)
+            state = "done"
+          }
+        }
+        t.quitSafely()
+      }
+    } catch (e: Throwable) {
+      synchronized(lock) {
+        if (mine == run) {
+          report.put("error", why(e))
+          state = "done"
+        }
+      }
+    }
+  }
+
+  /** "idle", "running:<part>" or "done". */
+  fun state(): String = state
+
+  /** What was read so far, as JSON: all of it once the state is "done". Never more than
+   *  MOST_CHARS: the parts that say least about controllers go first. */
+  fun take(): String = synchronized(lock) {
+    try {
+      report.put("schema", 1)
+      report.put("complete", state == "done")
+      report.put("state", state)
+      var text = report.toString()
+      val left = JSONArray()
+      for (name in arrayOf("files", "system_features", "usb", "audio", "input_devices")) {
+        if (text.length <= MOST_CHARS) break
+        report.remove(name)
+        left.put(name)
+        report.put("left_out_to_fit", left)
+        text = report.toString()
+      }
+      text
+    } catch (e: Throwable) {
+      "{\"error\":" + JSONObject.quote(why(e)) + "}"
+    }
+  }
+
+  private fun part(mine: Int, name: String, read: () -> Any) {
+    synchronized(lock) {
+      if (mine != run) return
+      state = "running:$name"
+    }
+    val value = tryOrError(read)
+    synchronized(lock) {
+      if (mine == run) report.put(name, value)
+    }
+  }
+
+  // ---- small helpers ----
+
+  private fun why(e: Throwable): String =
+    (e.javaClass.simpleName + (e.message?.let { ": $it" } ?: "")).take(MOST_TEXT)
+
+  private fun <T> tryOr(or: T, read: () -> T): T = try {
+    read()
+  } catch (e: Throwable) {
+    or
+  }
+
+  /** `read`'s answer, or what went wrong, so one refusal never costs the rest. */
+  private fun tryOrError(read: () -> Any): Any = try {
+    read()
+  } catch (e: Throwable) {
+    JSONObject().put("error", why(e))
+  }
+
+  /** A name as the system has it, without a hardware address some devices put in theirs. */
+  private fun text(s: CharSequence?): Any =
+    s?.toString()?.let { HARDWARE_ID.replace(it, "<mac>").take(MOST_TEXT) } ?: JSONObject.NULL
+
+  /** A number JSON can hold (neither NaN nor infinite), in its shortest form. */
+  private fun num(f: Float): Any = if (f.isNaN() || f.isInfinite()) JSONObject.NULL else f.toString().toDouble()
+
+  private fun hex4(v: Int): String = Integer.toHexString(v and 0xffff).padStart(4, '0')
+
+  private fun hex(v: Int): String = "0x" + Integer.toHexString(v)
+
+  private fun has(mask: Int, bits: Int) = (mask and bits) == bits
+
+  // ---- the device itself ----
+
+  private fun build(): JSONObject {
+    val o = JSONObject()
+      .put("manufacturer", text(Build.MANUFACTURER))
+      .put("brand", text(Build.BRAND))
+      .put("model", text(Build.MODEL))
+      .put("device", text(Build.DEVICE))
+      .put("product", text(Build.PRODUCT))
+      .put("hardware", text(Build.HARDWARE))
+      .put("board", text(Build.BOARD))
+      .put("build_id", text(Build.ID))
+      .put("build_type", text(Build.TYPE))
+      .put("sdk_int", Build.VERSION.SDK_INT)
+      .put("release", text(Build.VERSION.RELEASE))
+      .put("security_patch", text(Build.VERSION.SECURITY_PATCH))
+      .put("abis", JSONArray(Build.SUPPORTED_ABIS))
+    if (Build.VERSION.SDK_INT >= 31) {
+      o.put("soc_manufacturer", text(Build.SOC_MANUFACTURER))
+      o.put("soc_model", text(Build.SOC_MODEL))
+    }
+    return o
+  }
+
+  private val FEATURES = arrayOf(
+    "android.hardware.gamepad",
+    "android.hardware.touchscreen",
+    "android.hardware.touchscreen.multitouch",
+    "android.hardware.faketouch",
+    "android.hardware.usb.host",
+    "android.hardware.usb.accessory",
+    "android.hardware.bluetooth",
+    "android.hardware.bluetooth_le",
+    "android.hardware.sensor.gyroscope",
+    "android.hardware.sensor.accelerometer",
+    "android.hardware.audio.output",
+    "android.hardware.audio.pro",
+    "android.hardware.audio.low_latency",
+    "android.hardware.microphone",
+    "android.hardware.telephony",
+    "android.hardware.wifi",
+    "android.software.leanback",
+    "android.hardware.type.television",
+    "android.hardware.type.pc",
+    "android.hardware.type.embedded",
+    "android.hardware.type.automotive",
+    "android.hardware.type.watch",
+  )
+
+  private fun features(ctx: Context): JSONObject {
+    val pm = ctx.packageManager
+    val named = JSONObject()
+    for (f in FEATURES) named.put(f, tryOr(false) { pm.hasSystemFeature(f) })
+    val o = JSONObject().put("has", named)
+    // Every feature the system declares, by name: a device's maker adds its own.
+    val all = tryOr(emptyList<String>()) { pm.systemAvailableFeatures.mapNotNull { it.name }.sorted() }
+    o.put("all", JSONArray(all.take(MOST_FEATURES).map { it.take(MOST_TEXT) }))
+    if (all.size > MOST_FEATURES) o.put("more", all.size - MOST_FEATURES)
+    return o
+  }
+
+  // ---- input devices ----
+
+  private fun inputDevices(): JSONArray {
+    val out = JSONArray()
+    val ids = InputDevice.getDeviceIds()
+    for (id in ids.take(MOST_DEVICES)) {
+      val d = tryOr<InputDevice?>(null) { InputDevice.getDevice(id) } ?: continue
+      out.put(
+        try {
+          inputDevice(d)
+        } catch (e: Throwable) {
+          JSONObject().put("id", id).put("error", why(e))
+        },
+      )
+    }
+    if (ids.size > MOST_DEVICES) out.put(JSONObject().put("more", ids.size - MOST_DEVICES))
+    return out
+  }
+
+  private fun inputDevice(d: InputDevice): JSONObject {
+    val o = JSONObject()
+    val sources = d.sources
+    val pad = has(sources, InputDevice.SOURCE_GAMEPAD) || has(sources, InputDevice.SOURCE_JOYSTICK)
+    val external: Boolean? = if (Build.VERSION.SDK_INT >= 29) d.isExternal else null
+    // People name their own things (a keyboard, a headset), so the name of something plugged in or
+    // paired is left out. A controller's, a built-in device's and anything of Sony's is kept: that
+    // is what this is for.
+    val named = pad || d.vendorId == SONY || d.isVirtual || external == false
+    o.put("id", d.id)
+    o.put("name", if (named) text(d.name) else JSONObject.NULL)
+    if (!named) o.put("name_left_out", true)
+    o.put("vendor_id", hex4(d.vendorId))
+    o.put("product_id", hex4(d.productId))
+    o.put("sources", hex(sources))
+    o.put("source_names", sourceNames(sources))
+    o.put("external", external ?: JSONObject.NULL)
+    o.put("virtual", d.isVirtual)
+    if (Build.VERSION.SDK_INT >= 27) o.put("enabled", d.isEnabled)
+    o.put(
+      "keyboard_type",
+      when (d.keyboardType) {
+        InputDevice.KEYBOARD_TYPE_ALPHABETIC -> "alphabetic"
+        InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC -> "non_alphabetic"
+        else -> "none"
+      },
+    )
+    o.put("controller_number", d.controllerNumber)
+    o.put("microphone", tryOr<Any>(JSONObject.NULL) { d.hasMicrophone() })
+    o.put("motion_ranges", tryOrError { ranges(d) })
+    o.put("gamepad_keys", tryOrError { keys(d) })
+    if (Build.VERSION.SDK_INT >= 31) {
+      o.put("vibrators", tryOrError { deviceVibrators(d) })
+      o.put("lights", tryOrError { lights(d) })
+      o.put("sensors", tryOrError { sensors(d) })
+      o.put("battery_present", tryOr<Any>(JSONObject.NULL) { d.batteryState.isPresent })
+    } else {
+      // Before Android 12 an input device has one vibrator at most.
+      @Suppress("DEPRECATION")
+      o.put("vibrators", tryOrError { JSONArray().put(vibrator(d.vibrator)) })
+    }
+    return o
+  }
+
+  private val SOURCES = arrayOf(
+    InputDevice.SOURCE_KEYBOARD to "keyboard",
+    InputDevice.SOURCE_DPAD to "dpad",
+    InputDevice.SOURCE_GAMEPAD to "gamepad",
+    InputDevice.SOURCE_JOYSTICK to "joystick",
+    InputDevice.SOURCE_TOUCHSCREEN to "touchscreen",
+    InputDevice.SOURCE_MOUSE to "mouse",
+    InputDevice.SOURCE_STYLUS to "stylus",
+    InputDevice.SOURCE_BLUETOOTH_STYLUS to "bluetooth_stylus",
+    InputDevice.SOURCE_TRACKBALL to "trackball",
+    SOURCE_MOUSE_RELATIVE to "mouse_relative",
+    InputDevice.SOURCE_TOUCHPAD to "touchpad",
+    InputDevice.SOURCE_TOUCH_NAVIGATION to "touch_navigation",
+    SOURCE_ROTARY_ENCODER to "rotary_encoder",
+    InputDevice.SOURCE_HDMI to "hdmi",
+    SOURCE_SENSOR to "sensor",
+  )
+
+  private fun sourceNames(sources: Int): JSONArray {
+    val out = JSONArray()
+    for ((bits, name) in SOURCES) if (has(sources, bits)) out.put(name)
+    return out
+  }
+
+  private fun ranges(d: InputDevice): JSONArray {
+    val out = JSONArray()
+    val all = d.motionRanges
+    for (r in all.take(MOST_RANGES)) {
+      out.put(
+        JSONObject()
+          .put("axis", MotionEvent.axisToString(r.axis))
+          .put("source", hex(r.source))
+          .put("min", num(r.min))
+          .put("max", num(r.max))
+          .put("flat", num(r.flat))
+          .put("fuzz", num(r.fuzz))
+          .put("resolution", num(r.resolution)),
+      )
+    }
+    if (all.size > MOST_RANGES) out.put(JSONObject().put("more", all.size - MOST_RANGES))
+    return out
+  }
+
+  private val KEYS = intArrayOf(
+    KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_C,
+    KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_Z,
+    KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1,
+    KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.KEYCODE_BUTTON_R2,
+    KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR,
+    KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BUTTON_MODE,
+    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
+    KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER,
+    KeyEvent.KEYCODE_BUTTON_1, KeyEvent.KEYCODE_BUTTON_2, KeyEvent.KEYCODE_BUTTON_3,
+    KeyEvent.KEYCODE_BUTTON_4, KeyEvent.KEYCODE_BUTTON_5, KeyEvent.KEYCODE_BUTTON_6,
+    KeyEvent.KEYCODE_BUTTON_7, KeyEvent.KEYCODE_BUTTON_8, KeyEvent.KEYCODE_BUTTON_9,
+    KeyEvent.KEYCODE_BUTTON_10, KeyEvent.KEYCODE_BUTTON_11, KeyEvent.KEYCODE_BUTTON_12,
+    KeyEvent.KEYCODE_BUTTON_13, KeyEvent.KEYCODE_BUTTON_14, KeyEvent.KEYCODE_BUTTON_15,
+    KeyEvent.KEYCODE_BUTTON_16,
+    KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_MENU,
+  )
+
+  /** The gamepad keys the device says it has, by name. */
+  private fun keys(d: InputDevice): JSONArray {
+    val out = JSONArray()
+    val there = d.hasKeys(*KEYS)
+    for (i in KEYS.indices) {
+      if (i < there.size && there[i]) out.put(KeyEvent.keyCodeToString(KEYS[i]).removePrefix("KEYCODE_"))
+    }
+    return out
+  }
+
+  // ---- vibrators, lights, sensors ----
+
+  /** An input device's own vibrators (Android 12 and later). */
+  private fun deviceVibrators(d: InputDevice): JSONArray {
+    val out = JSONArray()
+    if (Build.VERSION.SDK_INT < 31) return out
+    val manager = d.vibratorManager
+    for (id in manager.vibratorIds.take(MOST_PARTS)) out.put(tryOrError { vibrator(manager.getVibrator(id)) })
+    return out
+  }
+
+  private val PRIMITIVES = arrayOf("click", "thud", "spin", "quick_rise", "slow_rise", "quick_fall", "tick", "low_tick")
+
+  /** What one vibrator says it can do, as far as this Android version lets an app ask. */
+  private fun vibrator(v: Vibrator): JSONObject {
+    val o = JSONObject()
+    if (Build.VERSION.SDK_INT >= 31) o.put("id", v.id)
+    o.put("has_vibrator", v.hasVibrator())
+    if (Build.VERSION.SDK_INT >= 26) o.put("amplitude_control", v.hasAmplitudeControl())
+    if (Build.VERSION.SDK_INT >= 30) {
+      // The ready-made effects, by their numbers: click 0, double click 1, tick 2, heavy click 5.
+      val names = arrayOf("click", "double_click", "tick", "heavy_click")
+      val supported = v.areEffectsSupported(0, 1, 2, 5)
+      val effects = JSONObject()
+      for (i in names.indices) {
+        effects.put(
+          names[i],
+          when (supported.getOrNull(i)) {
+            Vibrator.VIBRATION_EFFECT_SUPPORT_YES -> "yes"
+            Vibrator.VIBRATION_EFFECT_SUPPORT_NO -> "no"
+            else -> "unknown"
+          },
+        )
+      }
+      o.put("effects", effects)
+      // The composition primitives 1 to 8, each with how long it lasts (Android 12) where it has it.
+      val ids = IntArray(PRIMITIVES.size) { it + 1 }
+      val has = v.arePrimitivesSupported(*ids)
+      val lasts = if (Build.VERSION.SDK_INT >= 31) v.getPrimitiveDurations(*ids) else null
+      val primitives = JSONObject()
+      for (i in PRIMITIVES.indices) {
+        if (has.getOrNull(i) == true) primitives.put(PRIMITIVES[i], lasts?.getOrNull(i) ?: -1)
+      }
+      o.put("primitives_ms", primitives)
+    }
+    if (Build.VERSION.SDK_INT >= 34) {
+      o.put("q_factor", num(v.qFactor))
+      o.put("resonant_frequency_hz", num(v.resonantFrequency))
+    }
+    if (Build.VERSION.SDK_INT >= 36) {
+      o.put("envelope_effects", v.areEnvelopeEffectsSupported())
+      val profile = v.frequencyProfile
+      o.put("frequency_control", profile != null)
+      if (profile != null) {
+        o.put(
+          "frequency_profile",
+          JSONObject()
+            .put("min_hz", num(profile.minFrequencyHz))
+            .put("max_hz", num(profile.maxFrequencyHz))
+            .put("max_output_acceleration_gs", num(profile.maxOutputAccelerationGs)),
+        )
+      }
+    }
+    return o
+  }
+
+  private fun systemVibrator(ctx: Context): JSONObject {
+    if (Build.VERSION.SDK_INT >= 31) {
+      val manager = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+        ?: return JSONObject().put("error", "no vibrator manager")
+      // A handheld may have one in each grip: every one is listed.
+      val all = JSONArray()
+      for (id in manager.vibratorIds.take(MOST_PARTS)) all.put(tryOrError { vibrator(manager.getVibrator(id)) })
+      return JSONObject().put("default", tryOrError { vibrator(manager.defaultVibrator) }).put("vibrators", all)
+    }
+    @Suppress("DEPRECATION")
+    val v = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+      ?: return JSONObject().put("error", "no vibrator service")
+    return JSONObject().put("default", vibrator(v))
+  }
+
+  /** An input device's lights: a light bar, player lights (Android 12 and later). */
+  private fun lights(d: InputDevice): JSONArray {
+    val out = JSONArray()
+    if (Build.VERSION.SDK_INT < 31) return out
+    for (l in d.lightsManager.lights.take(MOST_PARTS)) {
+      out.put(
+        JSONObject()
+          .put("id", l.id)
+          .put("name", text(l.name))
+          .put("ordinal", l.ordinal)
+          .put("type", l.type)
+          .put(
+            "type_name",
+            when (l.type) {
+              8 -> "microphone"
+              10001 -> "input"
+              10002 -> "player_id"
+              10003 -> "keyboard_backlight"
+              else -> "other"
+            },
+          )
+          .put("brightness_control", l.hasBrightnessControl())
+          .put("rgb_control", l.hasRgbControl()),
+      )
+    }
+    return out
+  }
+
+  /** An input device's motion sensors: a gyroscope, an accelerometer (Android 12 and later). */
+  private fun sensors(d: InputDevice): JSONArray {
+    val out = JSONArray()
+    if (Build.VERSION.SDK_INT < 31) return out
+    for (s in d.sensorManager.getSensorList(Sensor.TYPE_ALL).take(MOST_PARTS)) {
+      out.put(
+        JSONObject()
+          .put("type", s.type)
+          .put("type_name", text(s.stringType))
+          .put("name", text(s.name))
+          .put("vendor", text(s.vendor)),
+      )
+    }
+    return out
+  }
+
+  // ---- sound outputs ----
+
+  private val SOUND_TYPES = mapOf(
+    1 to "builtin_earpiece", 2 to "builtin_speaker", 3 to "wired_headset", 4 to "wired_headphones",
+    5 to "line_analog", 6 to "line_digital", 7 to "bluetooth_sco", 8 to "bluetooth_a2dp", 9 to "hdmi",
+    10 to "hdmi_arc", 11 to "usb_device", 12 to "usb_accessory", 13 to "dock", 14 to "fm",
+    15 to "builtin_mic", 16 to "fm_tuner", 17 to "tv_tuner", 18 to "telephony", 19 to "aux_line",
+    20 to "ip", 21 to "bus", 22 to "usb_headset", 23 to "hearing_aid", 24 to "builtin_speaker_safe",
+    25 to "remote_submix", 26 to "ble_headset", 27 to "ble_speaker", 29 to "hdmi_earc",
+    30 to "ble_broadcast", 31 to "dock_analog", 32 to "multichannel_group",
+  )
+
+  /** Haptics can travel as extra channels of a sound output (a controller's own sound device). */
+  private fun audio(ctx: Context): JSONObject {
+    val o = JSONObject()
+    o.put(
+      "haptic_playback_supported",
+      if (Build.VERSION.SDK_INT >= 29) tryOr<Any>(JSONObject.NULL) { AudioManager.isHapticPlaybackSupported() } else JSONObject.NULL,
+    )
+    val manager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      ?: return o.put("error", "no audio service")
+    val devices = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    val out = JSONArray()
+    for (d in devices.take(MOST_PARTS)) out.put(tryOrError { output(d) })
+    o.put("outputs", out)
+    if (devices.size > MOST_PARTS) o.put("more", devices.size - MOST_PARTS)
+    return o
+  }
+
+  private fun output(d: AudioDeviceInfo): JSONObject {
+    val type = d.type
+    // A wireless headset or speaker carries the name its owner gave it: left out.
+    val wireless = type == 7 || type == 8 || type == 23 || type == 26 || type == 27 || type == 30
+    val masks = d.channelMasks
+    val o = JSONObject()
+      .put("type", type)
+      .put("type_name", SOUND_TYPES[type] ?: "other")
+      .put("product_name", if (wireless) JSONObject.NULL else text(d.productName))
+      .put("channel_counts", JSONArray(d.channelCounts))
+      .put("channel_masks", JSONArray(masks.map { hex(it) }))
+      .put("channel_index_masks", JSONArray(d.channelIndexMasks.map { hex(it) }))
+      // CHANNEL_OUT_HAPTIC_A and _B (0x20000000, 0x10000000): a mask with one carries haptics.
+      .put("haptic_channels", masks.any { (it and 0x30000000) != 0 })
+      .put("sample_rates", JSONArray(d.sampleRates))
+      .put("encodings", JSONArray(d.encodings))
+    if (wireless) o.put("product_name_left_out", true)
+    return o
+  }
+
+  // ---- USB ----
+
+  private fun usbClass(c: Int): String = when (c) {
+    0 -> "per_interface"
+    1 -> "audio"
+    2 -> "communications"
+    3 -> "hid"
+    5 -> "physical"
+    6 -> "still_image"
+    7 -> "printer"
+    8 -> "mass_storage"
+    9 -> "hub"
+    10 -> "cdc_data"
+    11 -> "smart_card"
+    13 -> "content_security"
+    14 -> "video"
+    224 -> "wireless_controller"
+    239 -> "miscellaneous"
+    254 -> "application_specific"
+    255 -> "vendor_specific"
+    else -> "other"
+  }
+
+  /** What is plugged in, as the system lists it to any app: ids, maker's names and classes. */
+  private fun usb(ctx: Context): JSONObject {
+    val o = JSONObject()
+    val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
+      ?: return o.put("error", "no usb service")
+    val devices = manager.deviceList.values.toList()
+    val out = JSONArray()
+    for (d in devices.take(MOST_PARTS)) {
+      out.put(
+        tryOrError {
+          val interfaces = JSONArray()
+          for (i in 0 until minOf(d.interfaceCount, MOST_PARTS)) {
+            val f = d.getInterface(i)
+            interfaces.put(
+              JSONObject()
+                .put("class", f.interfaceClass)
+                .put("class_name", usbClass(f.interfaceClass))
+                .put("subclass", f.interfaceSubclass)
+                .put("protocol", f.interfaceProtocol)
+                .put("endpoints", f.endpointCount),
+            )
+          }
+          JSONObject()
+            .put("vendor_id", hex4(d.vendorId))
+            .put("product_id", hex4(d.productId))
+            .put("manufacturer", text(d.manufacturerName))
+            .put("product", text(d.productName))
+            .put("device_class", d.deviceClass)
+            .put("device_class_name", usbClass(d.deviceClass))
+            .put("device_subclass", d.deviceSubclass)
+            .put("device_protocol", d.deviceProtocol)
+            .put("interfaces", interfaces)
+        },
+      )
+    }
+    o.put("devices", out)
+    if (devices.size > MOST_PARTS) o.put("more", devices.size - MOST_PARTS)
+    return o
+  }
+
+  // ---- what an app may see of the kernel's HID files ----
+
+  private fun files(): JSONObject = JSONObject()
+    .put("dev_hidraw", nodes(File("/dev"), "hidraw"))
+    .put("dev_input_event", nodes(File("/dev/input"), "event"))
+    .put("dev_uhid", node(File("/dev/uhid")))
+    .put("dev_uinput", node(File("/dev/uinput")))
+    .put("proc_bus_input_devices", textFile(File("/proc/bus/input/devices"), MOST_LINES))
+    .put("sys_class_hidraw", hidraw())
+    .put("sys_class_leds", names(File("/sys/class/leds")))
+
+  /** One file: whether an app sees it, and may read or write it. Asked, never opened. */
+  private fun node(f: File): JSONObject = JSONObject()
+    .put("path", f.path)
+    .put("there", tryOr(false) { f.exists() })
+    .put("readable", tryOr(false) { f.canRead() })
+    .put("writable", tryOr(false) { f.canWrite() })
+
+  /** The numbered files `prefix`0, `prefix`1… in `dir`. Where an app may not list the folder, the
+   *  first numbers are asked for one by one. */
+  private fun nodes(dir: File, prefix: String): JSONObject {
+    val o = JSONObject().put("folder", node(dir))
+    val listed = tryOr<Array<String>?>(null) { dir.list() }
+    o.put("listable", listed != null)
+    val found = listed?.filter { it.startsWith(prefix) }?.sortedBy { it.removePrefix(prefix).toIntOrNull() ?: Int.MAX_VALUE }
+      ?: (0 until MOST_NODES).map { prefix + it }.filter { tryOr(false) { File(dir, it).exists() } }
+    val out = JSONArray()
+    for (n in found.take(MOST_NODES)) out.put(node(File(dir, n)))
+    o.put("nodes", out)
+    if (found.size > MOST_NODES) o.put("more", found.size - MOST_NODES)
+    return o
+  }
+
+  /** A text file's first lines, where an app may read it. */
+  private fun textFile(f: File, most: Int): JSONObject {
+    val o = node(f)
+    if (!o.optBoolean("readable")) return o
+    try {
+      val lines = ArrayList<String>()
+      var chars = 0
+      f.bufferedReader().use { r ->
+        while (lines.size < most && chars < 24_000) {
+          val line = r.readLine() ?: break
+          lines.add(line.take(300))
+          chars += line.length
+        }
+      }
+      o.put("lines", JSONArray(clean(lines)))
+    } catch (e: Throwable) {
+      o.put("read_error", why(e))
+    }
+    return o
+  }
+
+  // Not \b: an address after an underscore ("battery_a0:…") has no word boundary before it.
+  private val HARDWARE_ID = Regex("(?i)(?<![0-9a-f])[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}(?![0-9a-f])")
+  private val OWN_ID = Regex("(?i)\\b(Uniq|HID_UNIQ)=(.+)")
+  private val NAME = Regex("(?i)\\b(Name|HID_NAME)=(.+)")
+  // "I: Bus=0005 Vendor=054c …" in /proc/bus/input/devices, "HID_ID=0005:0000054C:…" in a uevent.
+  private val WIRELESS = Regex("(?i)\\bBus=0005\\b|\\bHID_ID=0005:")
+  private val SONYS = Regex("(?i)\\bVendor=054c\\b|\\bHID_ID=[0-9a-f]{4}:0000054c:")
+  private val JOYSTICK = Regex("Handlers=.*\\bjs\\d")
+
+  /** Kernel text as it may be kept, one block per device (a blank line between them). What a
+   *  device calls its own (the id it was made or paired with) is taken out, and any such id found
+   *  elsewhere. A wireless device that is neither a controller nor Sony's loses its name as well:
+   *  people name those. `KEY=` is spelled KEYBITS=, or the report's own cleaning would take a
+   *  device's key list for a secret. */
+  private fun clean(lines: List<String>): List<String> {
+    val out = ArrayList<String>()
+    var from = 0
+    while (from < lines.size) {
+      var to = from
+      while (to < lines.size && lines[to].isNotBlank()) to++
+      val block = lines.subList(from, to)
+      val all = block.joinToString("\n")
+      val nameless = WIRELESS.containsMatchIn(all) && !SONYS.containsMatchIn(all) && !JOYSTICK.containsMatchIn(all)
+      for (line in block) {
+        var s = OWN_ID.replace(line, "\$1=<removed>")
+        if (nameless) s = NAME.replace(s, "\$1=<left out>")
+        out.add(HARDWARE_ID.replace(s, "<mac>").replace("KEY=", "KEYBITS="))
+      }
+      if (to < lines.size) out.add("")
+      from = to + 1
+    }
+    return out
+  }
+
+  /** Each HID device the kernel lists, with its `uevent` (ids, name, driver) where an app may read it. */
+  private fun hidraw(): JSONObject {
+    val dir = File("/sys/class/hidraw")
+    val o = JSONObject().put("folder", node(dir))
+    val listed = tryOr<Array<String>?>(null) { dir.list() }
+    o.put("listable", listed != null)
+    val found = listed?.sorted() ?: (0 until 16).map { "hidraw$it" }.filter { tryOr(false) { File(dir, it).exists() } }
+    val out = JSONArray()
+    for (n in found.take(16)) out.put(textFile(File(dir, "$n/device/uevent"), 16))
+    o.put("devices", out)
+    return o
+  }
+
+  /** The names in a folder, where an app may list it. */
+  private fun names(dir: File): JSONObject {
+    val o = node(dir)
+    val listed = tryOr<Array<String>?>(null) { dir.list() }
+    o.put("listable", listed != null)
+    if (listed != null) {
+      o.put("names", JSONArray(listed.sorted().take(64).map { HARDWARE_ID.replace(it.take(80), "<mac>") }))
+      if (listed.size > 64) o.put("more", listed.size - 64)
+    }
+    return o
+  }
+}
+KT
+  echo "wrote ControllerInventory.kt"
+
+  # The inventory must never read what names a device or a person, whatever a later change adds:
+  # a factory number, a hardware or network identifier, an account, the installed apps, or anything
+  # that needs a permission or asks the person. Checked here, so such a line stops the build.
+  python3 - "$(dirname "$mainactivity")/ControllerInventory.kt" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+banned = [
+    r"getSerial", r"serialNumber", r"Build\.SERIAL", r"ANDROID_ID", r"Settings\.Secure",
+    r"getAddress", r"\.address\b", r"[mM]acAddress", r"getHardwareAddress", r"WifiInfo",
+    r"BluetoothAdapter", r"BluetoothDevice", r"getDescriptor", r"\.descriptor\b",
+    r"\.deviceName\b", r"getDeviceName", r"AccountManager", r"getAccounts", r"TelephonyManager",
+    r"getInstalled", r"queryIntentActivities", r"requestPermission", r"checkSelfPermission",
+    r"hasPermission", r"FileOutputStream", r"\.writeText\b", r"openDevice",
+]
+found = [b for b in banned if re.search(b, src)]
+if found:
+    sys.exit("::error::ControllerInventory.kt may not read what names a device or a person, ask for a permission or write: " + ", ".join(found))
+print("ControllerInventory.kt reads nothing that names a device or a person")
+PY
+
+  python3 - "$mainactivity" <<'PY'
+import sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+if "PS5UploadControllers" in src:
+    print("MainActivity.kt already exposes PS5UploadControllers — skipping")
+    sys.exit(0)
+anchor = "    super.onWebViewCreate(webView)\n"
+if anchor not in src:
+    sys.exit("::error::onWebViewCreate not found in MainActivity.kt (step 3 must run first)")
+src = src.replace(anchor, anchor + """    // What controllers the device has and can do, for a bug report (step 22, ControllerInventory.kt).
+    webView.addJavascriptInterface(object {
+      @android.webkit.JavascriptInterface
+      fun start() = ControllerInventory.start(applicationContext)
+      @android.webkit.JavascriptInterface
+      fun state(): String = ControllerInventory.state()
+      @android.webkit.JavascriptInterface
+      fun take(): String = ControllerInventory.take()
+    }, "PS5UploadControllers")
+""", 1)
+open(path, "w", encoding="utf-8").write(src)
+print("patched MainActivity.kt to expose PS5UploadControllers")
+PY
+fi
+
+# --- (23) a DualSense on a USB cable (#1435) ------------------------------
+# Adaptive triggers need the controller itself, which Android gives an app after the person allows
+# it (its own dialog; no permission in the manifest). PadUsb.kt finds a DualSense on a cable, asks,
+# opens it and hands the file descriptor to Rust (client/src-tauri/src/commands/pad_usb.rs), which
+# takes it from the system only while a stream plays with the app in front. The activity says when
+# it comes and goes: leaving it waits (half a second at most) until the controller is the system's
+# again, because Android may freeze or end the process right after. At start it also gives back a
+# controller an earlier run left without a driver by ending while it had it. The class is rewritten
+# on every run, like TransferService.
+if [ -n "$mainactivity" ]; then
+  cat >"$(dirname "$mainactivity")/PadUsb.kt" <<'KT'
+package com.phantomptr.ps5upload
+
+// Written by scripts/release/android-postinit-patch.sh (step 23); edit it there.
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import kotlin.concurrent.thread
+
+/**
+ * A DualSense on a USB cable, for the app's own reader (pad_usb.rs): found, asked for and opened
+ * here, read and given back there. Never logs what names the controller (its path or number).
+ */
+object PadUsb {
+  private const val TAG = "PS5UploadPadUsb"
+  private const val ACTION = "com.phantomptr.ps5upload.PAD_USB"
+  private const val SONY = 0x054c
+  private const val DUALSENSE = 0x0ce6
+  private const val DUALSENSE_EDGE = 0x0df2
+  /** The controller inside a PlayStation Portal, only when its own switch is on. People with one
+   *  read a plain DualSense's number from it (#1435), so that switch takes either. */
+  private const val PORTAL = 0x0e45
+
+  // What open() answers first (pad_usb_android.rs has the same).
+  private const val NONE = 0
+  private const val ASKING = 1
+  private const val REFUSED = 2
+  private const val CANNOT_OPEN = 3
+  private const val ALLOWED = 4
+
+  private val lock = Any()
+  private var app: Context? = null
+  /** The controller Android's dialog is up for, and the one the person said no to. */
+  private var askingFor: String? = null
+  private var refusedFor: String? = null
+  private var asked = 0
+  private var allowed = 0
+  private var refused = 0
+
+  // Rust (pad_usb_android.rs).
+  @JvmStatic private external fun front(on: Boolean)
+  @JvmStatic private external fun gone()
+  @JvmStatic private external fun heal(fd: Int, itf: Int)
+
+  /** The dialog closed. What it answered is asked of the system, not read from the message. */
+  private val answered = object : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+      synchronized(lock) {
+        val name = askingFor ?: return
+        askingFor = null
+        val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
+        val device = manager?.deviceList?.get(name)
+        if (device != null && manager.hasPermission(device)) {
+          allowed += 1
+        } else {
+          refused += 1
+          refusedFor = name
+        }
+      }
+    }
+  }
+
+  /** The app's activity was created. */
+  fun start(activity: Context) {
+    val ctx = activity.applicationContext
+    synchronized(lock) {
+      if (app != null) return
+      app = ctx
+      val filter = IntentFilter(ACTION)
+      if (Build.VERSION.SDK_INT >= 33) {
+        ctx.registerReceiver(answered, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        ctx.registerReceiver(answered, filter)
+      }
+    }
+    thread(name = "ps5upload-pad-heal") { giveBackLeft(ctx) }
+  }
+
+  /** The activity came to the front, or leaves it. */
+  fun inFront(on: Boolean) = native { front(on) }
+
+  /** The activity is closed for good. */
+  fun closed() = native { gone() }
+
+  private fun native(call: () -> Unit) {
+    try {
+      call()
+    } catch (e: UnsatisfiedLinkError) {
+      Log.w(TAG, "the app's library is not loaded")
+    }
+  }
+
+  /** Ask again after a "no" (the person turned the switch on, or started a stream). */
+  @JvmStatic
+  fun askAgain() {
+    synchronized(lock) {
+      refusedFor = null
+      askingFor = null
+    }
+  }
+
+  /** [1 when Android lists a PlayStation Portal's own controller (the app need not be allowed it),
+   *  asked, allowed, refused]. */
+  @JvmStatic
+  fun about(): IntArray {
+    synchronized(lock) {
+      val manager = app?.getSystemService(Context.USB_SERVICE) as? UsbManager
+      val portal = manager != null && find(manager) { it == PORTAL } != null
+      return intArrayOf(if (portal) 1 else 0, asked, allowed, refused)
+    }
+  }
+
+  /**
+   * What pad_haptics_fine.rs decides by whether a Portal's own controller can vibrate finely. First
+   * line, 1 or 0 each: the device is a PlayStation, a DualSense is on USB, Android plays haptic
+   * channels. Then a line for each sound output on USB: channel counts, rates, name. It stays in
+   * the app.
+   */
+  @JvmStatic
+  fun sound(): String {
+    val ctx = synchronized(lock) { app } ?: return ""
+    try {
+      val usb = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager
+      val pad = usb != null && find(usb) { it == PORTAL || it == DUALSENSE } != null
+      val haptics = Build.VERSION.SDK_INT >= 29 && AudioManager.isHapticPlaybackSupported()
+      val out = StringBuilder()
+      out.append(listOf(Build.BRAND.equals("playstation", ignoreCase = true), pad, haptics).joinToString(" ") { if (it) "1" else "0" })
+      val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return out.toString()
+      for (d in audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+        // TYPE_USB_HEADSET is newer than the app's oldest Android, so by its number.
+        if (d.type != AudioDeviceInfo.TYPE_USB_DEVICE && d.type != 22) continue
+        val name = d.productName.toString().replace(Regex("[\\t\\r\\n]"), " ")
+        out.append('\n').append(d.channelCounts.joinToString(",")).append('\t').append(d.sampleRates.joinToString(",")).append('\t').append(name)
+      }
+      return out.toString()
+    } catch (e: RuntimeException) {
+      Log.w(TAG, "the sound outputs cannot be read: ${e.javaClass.simpleName}")
+      return ""
+    }
+  }
+
+  /**
+   * The controller to use: asks for it when Android has not allowed it yet, and with `open` opens
+   * it. [answer, fd, product, interface, endpoint in, endpoint out]; the descriptor is the caller's.
+   */
+  @JvmStatic
+  fun open(dualsense: Boolean, portal: Boolean, open: Boolean): IntArray {
+    synchronized(lock) {
+      val ctx = app ?: return answer(NONE)
+      val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return answer(NONE)
+      try {
+        val device = find(manager) {
+          (dualsense && (it == DUALSENSE || it == DUALSENSE_EDGE)) || (portal && (it == PORTAL || it == DUALSENSE))
+        }
+        if (device == null) {
+          askingFor = null
+          refusedFor = null
+          return answer(NONE)
+        }
+        if (!manager.hasPermission(device)) {
+          if (refusedFor == device.deviceName) return answer(REFUSED)
+          if (askingFor != device.deviceName) {
+            val back = Intent(ACTION).setPackage(ctx.packageName)
+            manager.requestPermission(device, PendingIntent.getBroadcast(ctx, 0, back, PendingIntent.FLAG_IMMUTABLE))
+            askingFor = device.deviceName
+            asked += 1
+          }
+          return answer(ASKING)
+        }
+        if (!open) return answer(ALLOWED)
+        val hid = hid(device) ?: return answer(CANNOT_OPEN)
+        val fd = descriptor(manager, device)
+        if (fd < 0) return answer(CANNOT_OPEN)
+        val ends = intArrayOf(UsbConstants.USB_DIR_IN, UsbConstants.USB_DIR_OUT).map { endpoint(hid, it) }
+        return answer(ALLOWED, fd, device.productId, hid.id, ends[0], ends[1])
+      } catch (e: RuntimeException) {
+        // A device without the dialog, a controller gone between two calls.
+        Log.w(TAG, "the controller cannot be used: ${e.javaClass.simpleName}")
+        return answer(CANNOT_OPEN)
+      }
+    }
+  }
+
+  private fun answer(what: Int, vararg more: Int): IntArray {
+    val out = intArrayOf(what, -1, 0, 0, 0, 0)
+    more.copyInto(out, 1)
+    return out
+  }
+
+  private fun find(manager: UsbManager, wanted: (Int) -> Boolean): UsbDevice? =
+    manager.deviceList.values.firstOrNull { it.vendorId == SONY && wanted(it.productId) && hid(it) != null }
+
+  /** The interface with the controller's buttons (its others are its sound). */
+  private fun hid(device: UsbDevice): UsbInterface? =
+    (0 until device.interfaceCount).map { device.getInterface(it) }
+      .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_HID && endpoint(it, UsbConstants.USB_DIR_IN) != 0 }
+
+  private fun endpoint(itf: UsbInterface, direction: Int): Int =
+    (0 until itf.endpointCount).map { itf.getEndpoint(it) }
+      .firstOrNull { it.type == UsbConstants.USB_ENDPOINT_XFER_INT && it.direction == direction }?.address ?: 0
+
+  /** A descriptor of our own: Android's connection is closed at once, so Rust is the only owner. */
+  private fun descriptor(manager: UsbManager, device: UsbDevice): Int {
+    val connection = manager.openDevice(device) ?: return -1
+    try {
+      return ParcelFileDescriptor.fromFd(connection.fileDescriptor).detachFd()
+    } catch (e: java.io.IOException) {
+      return -1
+    } finally {
+      connection.close()
+    }
+  }
+
+  /** A controller an earlier run of the app had when it ended has no driver: give it back. Android
+   *  still allows the app that controller until it is unplugged; without that nothing is opened. */
+  private fun giveBackLeft(ctx: Context) {
+    val manager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+    try {
+      for (device in manager.deviceList.values) {
+        val known = device.productId == DUALSENSE || device.productId == DUALSENSE_EDGE || device.productId == PORTAL
+        if (device.vendorId != SONY || !known || !manager.hasPermission(device)) continue
+        val hid = hid(device) ?: continue
+        val fd = descriptor(manager, device)
+        if (fd >= 0) native { heal(fd, hid.id) }
+      }
+    } catch (e: RuntimeException) {
+      Log.w(TAG, "could not look for a controller left behind: ${e.javaClass.simpleName}")
+    }
+  }
+}
+KT
+  echo "wrote PadUsb.kt"
+
+  # Rust finds the class and its methods by name, and the native ones are found by theirs.
+  cat >"$root/client/src-tauri/gen/android/app/ps5upload-padusb.pro" <<'PRO'
+# PadUsb is driven from Rust over JNI (pad_usb_android.rs); keep its names.
+-keep class com.phantomptr.ps5upload.PadUsb { *; }
+PRO
+  echo "wrote ps5upload-padusb.pro"
+
+  python3 - "$mainactivity" <<'PY'
+import sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+if "PadUsb." in src:
+    print("MainActivity.kt already has PadUsb — skipping")
+    sys.exit(0)
+hooks = [
+    # After WryActivity loaded the app's library.
+    ("    super.onCreate(savedInstanceState)\n", "    super.onCreate(savedInstanceState)\n    PadUsb.start(this)\n"),
+    ("    super.onResume()\n", "    super.onResume()\n    PadUsb.inFront(true)\n"),
+    # Before anything else as the app leaves the front (picture in picture too).
+    ("    super.onPause()\n", "    PadUsb.inFront(false)\n    super.onPause()\n"),
+    ("  override fun onDestroy() {\n", "  override fun onDestroy() {\n    if (isFinishing) PadUsb.closed()\n"),
+]
+for old, new in hooks:
+    if src.count(old) != 1:
+        sys.exit(f"::error::{old.strip()} is not in MainActivity.kt exactly once (steps 9, 12 and 16 must run first)")
+    src = src.replace(old, new)
+open(path, "w", encoding="utf-8").write(src)
+print("patched MainActivity.kt to take and give back a controller on USB")
 PY
 fi
 

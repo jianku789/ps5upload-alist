@@ -26,7 +26,8 @@ function appKeys() {
   const source = fs.readFileSync(process.env.UPDATE_KEYS_SOURCE || APP, "utf8");
   const list = /const PUBLIC_KEYS: &\[&str\] = &\[([^\]]*)\]/.exec(source);
   if (!list) throw new Error("no PUBLIC_KEYS list in the app's update_sources.rs");
-  return [...list[1].replace(/\/\/.*/g, "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  // Strings before comments: a key (base64) can have // in it.
+  return [...list[1].matchAll(/"([^"]+)"|\/\/.*/g)].flatMap((m) => m[1] ?? []);
 }
 
 const publicOf = (key) => createPublicKey(key).export({ type: "spki", format: "der" }).subarray(DER_PREFIX.length).toString("base64");
@@ -53,10 +54,10 @@ if (mode === "sign" && a && b) {
   if (!key) {
     console.log(
       pem
-        ? "::warning::UPDATE_SIGNING_KEY is not an Ed25519 private key (PEM): latest.json is not signed, mirrors can't use this release"
-        : "::warning::no UPDATE_SIGNING_KEY: latest.json is not signed, mirrors can't use this release",
+        ? "::error::UPDATE_SIGNING_KEY is not an Ed25519 private key (PEM): latest.json is not signed, and the app takes no unsigned update"
+        : "::error::no UPDATE_SIGNING_KEY: latest.json is not signed, and the app takes no unsigned update",
     );
-    process.exit(0);
+    process.exit(1);
   }
   const data = fs.readFileSync(a);
   fs.writeFileSync(b, `${sign(null, data, key).toString("base64")}\n`);

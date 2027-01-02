@@ -22,7 +22,7 @@ import {
   type ConsoleShareProto,
 } from "../../api/consoleShares";
 import type { Connection } from "../../api/remote";
-import { isWebdavShareProto, userAgentProblem } from "../../lib/userAgent";
+import { DEFAULT_USER_AGENT, isWebdavShareProto, userAgentProblem } from "../../lib/userAgent";
 import { useConnectionStore } from "../../state/connection";
 import { useTr } from "../../state/lang";
 
@@ -187,7 +187,7 @@ export function ShareUserAgentField({ form, tr, set }: { form: ShareForm; tr: Tr
     <Input
       label={tr("conn_user_agent", undefined, "User-Agent (optional)")}
       value={form.userAgent}
-      placeholder={tr("conn_user_agent_placeholder", undefined, "ps5upload")}
+      placeholder={DEFAULT_USER_AGENT}
       autoComplete="off"
       spellCheck={false}
       hint={tr("conn_user_agent_hint", undefined, "Leave blank to use the default: ps5upload. Applies only to this WebDAV connection.")}
