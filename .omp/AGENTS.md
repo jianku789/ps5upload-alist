@@ -6,7 +6,7 @@ Fork of `phantomptr/ps5upload` at `https://github.com/jianku789/ps5upload-alist.
 ## Branches and commits
 
 - `main`: ff-only mirror of `phantomptr/ps5upload` main.
-- `alist`: fork integration branch (`v14.0.19` upstream merged 2026-12-30 via merge commit `1fb7c600a`). Keep this checked out normally.
+- `alist`: fork integration branch (`v14.0.26` upstream merged 2027-01-02 via merge commit `adae8e442`). Keep this checked out normally.
 - Repo-local git identity: `jianku789 <56704339+jianku789@users.noreply.github.com>`.
 - Commit style: English conventional-ish subjects (`feat(scope): ...`, `fix(scope): ...`, `test(scope): ...`, `merge: ...`).
 
@@ -26,14 +26,19 @@ Fork of `phantomptr/ps5upload` at `https://github.com/jianku789/ps5upload-alist.
 ## Merge main into alist
 
 1. `git checkout alist && git merge --no-edit main`.
-2. Known compatible conflict: `engine/crates/ps5upload-engine/src/remote/webdav_fs.rs` — fork adds per-connection `user_agent` plumbing; upstream added `WebdavFs::file()` and `open_listed()` size validation. Keep both: include `user_agent: self.user_agent.clone()` in `WebdavInner` and `Self` literals (`fn file`, `open_listed`), and use `self.file(path, e.size, None)` from `open()`.
+2. Upstream v14.0.21 absorbed the fork's earlier custom features (connection `user_agent`, WebDAV redirect handling/download concurrency, install request wait, SMB WebDAV serve). On conflicts in shared files, prefer upstream's version (`git checkout MERGE_HEAD -- <path>`, then `git add`); the merged tree should equal upstream plus the fork-only extras:
+   - `.github/workflows/custom-release.yml`, `scripts/release/custom-verify-artifacts.mjs`, `.omp/*`
+   - `.github/workflows/publish.yml`: `tags: ['v*', '!v*-alist*']`
+   - `.gitignore`: `!/.omp/AGENTS.md` exception
+   - After committing, `git diff <merge>^2 --name-status` must list only those differences.
 3. Verification (from `engine/` with `PATH="$HOME/.cargo/bin:$PATH"`):
    - `cargo check -p ps5upload-engine --lib`
-   - `cargo test -p ps5upload-engine --lib remote::store`
-   - `cargo test -p ps5upload-engine --lib remote::webdav_fs` (18 pass, 1 ignored needing external server)
+   - `cargo test -p ps5upload-engine --lib remote::store` (33 pass)
+   - `cargo test -p ps5upload-engine --lib remote::webdav_fs` (25 pass, 1 ignored needing external server)
+   - Host C selftests from `custom-release.yml` (`dav_url`, `user_agent`, `smbd_copy`, `webui_settings`, `smbd_serve`, `webui_smb`) — all pass.
 4. Commit merge (`Merge branch 'main' into alist`), then push `alist`.
 
-Environment on this machine: rustup minimal toolchain auto-selected from `rust-toolchain.toml` (1.100.1), `build-essential`/`pkg-config` installed, submodules `third_party/ava1` and `third_party/lwip` initialized. No Node/npm installed globally, so client/payload suites are not runnable locally; validate JSON/YAML with Python (`pyyaml` available). `git diff --cached --check` before committing.
+Environment on this machine: rustup minimal toolchain auto-selected from `rust-toolchain.toml` (1.100.1), `build-essential`/`pkg-config`/`clang` installed, submodules `third_party/ava1` and `third_party/lwip` initialized (update ava1 after upstream bumps it: `git submodule update --init third_party/ava1`). No Node/npm installed globally, so client/payload suites are not runnable locally; validate JSON/YAML with Python (`pyyaml` available). `git diff --cached --check` before committing.
 
 ## Release (tag -> GitHub Actions)
 
